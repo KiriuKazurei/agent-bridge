@@ -1,0 +1,183 @@
+"""Worker handles and the task envelope / delivery text format."""
+
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass
+
+from conductor.errors import ConductorError
+from conductor.models import DELIVERY_BEGIN, DELIVERY_END, validate_delivery, validate_envelope
+
+REPORT_FORMAT = (
+    "完成后只追加一个交付块，不要加围栏标记以外的解释。"
+    "JSON 必须符合 Conductor delivery schema。\n"
+    f"{DELIVERY_BEGIN}\n"
+    '{"summary":"...","files":[],"diff_stat":"","commands":[],"checklist":[{"item":"...","ok":true}]}\n'
+    f"{DELIVERY_END}"
+)
+
+
+@dataclass(frozen=True)
+class WorkerSpec:
+    workspace: str
+    agent_name: str
+    cwd: str
+    kind: str
+    launch_cmd: str
+    use_shell_launch: bool = False
+
+
+@dataclass(frozen=True)
+class WorkerHandle:
+    name: str
+    kind: str
+    pane_id: str
+    cwd: str
+    harness: str
+
+
+def render_prompt(envelope: dict) -> str:
+    validate_envelope(envelope)
+    criteria = "\n".join(f"- {item}" for item in envelope["acceptance_criteria"])
+    requirements = ", ".join(envelope["requirement_ids"])
+    return (
+        "# Conductor Task\n"
+        f"task_id: {envelope['task_id']}\n"
+        f"attempt_id: {envelope['attempt_id']}\n"
+        f"executor: {envelope['executor']}\n"
+        f"requirements: {requirements}\n\n"
+        "## goal\n"
+        f"{envelope['goal']}\n\n"
+        "## scope\n"
+        f"{envelope['scope']}\n\n"
+        "## out_of_scope\n"
+        f"{envelope['out_of_scope']}\n\n"
+        "## acceptance_criteria\n"
+        f"{criteria}\n\n"
+        "## report_format\n"
+        f"{envelope['report_format']}\n"
+    )
+
+
+def build_envelope(
+    *,
+    task_id: str,
+    attempt_id: str,
+    requirement_ids: list[str],
+    goal: str,
+    scope: str,
+    out_of_scope: str,
+    acceptance_criteria: list[str],
+    executor: str,
+) -> dict:
+    envelope = {
+        "task_id": task_id,
+        "attempt_id": attempt_id,
+        "requirement_ids": requirement_ids,
+        "goal": goal,
+        "scope": scope,
+        "out_of_scope": out_of_scope,
+        "acceptance_criteria": acceptance_criteria,
+        "executor": executor,
+        "report_format": REPORT_FORMAT,
+    }
+    validate_envelope(envelope)
+    return envelope
+
+
+def parse_delivery(text: str) -> dict | None:
+    if not text or DELIVERY_BEGIN not in text:
+        return None
+    pattern = re.compile(
+        re.escape(DELIVERY_BEGIN) + r"\s*(.*?)\s*" + re.escape(DELIVERY_END),
+        re.DOTALL,
+    )
+    matches = pattern.findall(text)
+    if not matches:
+        if DELIVERY_BEGIN in text:
+            raise ConductorError("delivery_unparseable", "发现交付标记但无法截取 JSON 块")
+        return None
+    raw = matches[-1].strip()
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ConductorError("delivery_unparseable", f"交付 JSON 无法解析: {exc}") from exc
+    try:
+        return validate_delivery(data)
+    except ConductorError as exc:
+        raise ConductorError("delivery_unparseable", exc.message) from exc
+
+
+def delivery_block(delivery: dict) -> str:
+    validate_delivery(delivery)
+    return f"{DELIVERY_BEGIN}\n{json.dumps(delivery, ensure_ascii=False)}\n{DELIVERY_END}\n"
+
+
+class HerdrPromptExecutor:
+    """Shared Herdr pane prompt path for DSH, Pi, and WorkBuddy."""
+
+    def __init__(
+        self,
+        herdr,
+        *,
+        harness: str,
+        kind: str,
+        launch_cmd: str,
+        use_shell_launch: bool = False,
+    ):
+        self.herdr = herdr
+        self.harness = harness
+        self.kind = kind
+        self.launch_cmd = launch_cmd
+        self.use_shell_launch = use_shell_launch
+
+    def agent_name(self, project_id: str, role: str = "exec") -> str:
+        return f"cond-{project_id[:8]}-{role}-{self.harness}"
+
+    def resolve_launch(self, ref: str) -> str:
+        target = ref.split(":", 1)[1] if ":" in ref else ""
+        if target.startswith("profile="):
+            profile = target.split("=", 1)[1]
+            if not re.fullmatch(r"[A-Za-z0-9_-]+", profile):
+                raise ConductorError("invalid_args", "profile 只允许字母、数字、下划线和连字符")
+            if self.harness == "dsh":
+                return f"dsh {profile}"
+        return self.launch_cmd
+
+    def ensure_runtime(self, spec: WorkerSpec) -> WorkerHandle:
+        pane_id = self.herdr.ensure_worker(
+            workspace=spec.workspace,
+            worker_name=spec.agent_name,
+            kind=spec.kind,
+            cwd=spec.cwd,
+            launch_cmd=spec.launch_cmd,
+            use_shell_launch=spec.use_shell_launch,
+        )
+        return WorkerHandle(
+            name=spec.agent_name,
+            kind=spec.kind,
+            pane_id=pane_id,
+            cwd=spec.cwd,
+            harness=self.harness,
+        )
+
+    def open_for(self, *, project_id: str, cwd: str, ref: str, role: str = "exec") -> WorkerHandle:
+        spec = WorkerSpec(
+            workspace=f"cond-{project_id[:8]}",
+            agent_name=self.agent_name(project_id, role),
+            cwd=cwd,
+            kind=self.kind,
+            launch_cmd=self.resolve_launch(ref),
+            use_shell_launch=self.use_shell_launch,
+        )
+        return self.ensure_runtime(spec)
+
+    def dispatch_attempt(self, handle: WorkerHandle, prompt: str) -> str:
+        return self.herdr.prompt(handle.name, prompt)
+
+    def poll(self, handle: WorkerHandle) -> str:
+        return self.herdr.status(handle.name)
+
+    def collect_text(self, handle: WorkerHandle) -> str:
+        return self.herdr.read(handle.name)

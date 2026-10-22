@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+*.egg-info/
+.venv/
+venv/
+dist/
+build/
+.conductor/
+third_party/herdr/current/
+third_party/herdr/*.zip

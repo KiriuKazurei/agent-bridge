@@ -1,0 +1,41 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agent-bridge.local/schemas/delivery.json",
+  "title": "Delivery",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["summary", "files", "diff_stat", "commands", "checklist"],
+  "properties": {
+    "summary": {"type": "string", "minLength": 1},
+    "files": {
+      "type": "array",
+      "items": {"type": "string"}
+    },
+    "diff_stat": {"type": "string"},
+    "commands": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["command"],
+        "properties": {
+          "command": {"type": "string", "minLength": 1},
+          "exit_code": {"type": "integer"},
+          "output_path": {"type": ["string", "null"]}
+        }
+      }
+    },
+    "checklist": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["item", "ok"],
+        "properties": {
+          "item": {"type": "string", "minLength": 1},
+          "ok": {"type": "boolean"}
+        }
+      }
+    }
+  }
+}

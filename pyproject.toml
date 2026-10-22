@@ -1,0 +1,28 @@
+[project]
+name = "agent-bridge"
+version = "0.1.0"
+description = "Conductor: cross-harness task DAG, dispatch, and acceptance ledger on top of Herdr."
+readme = "docs/ARCHITECTURE.md"
+requires-python = ">=3.11"
+license = "MIT"
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[project.scripts]
+conductor-mcp = "conductor.mcp_server:main"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+markers = [
+  "herdr: live Herdr/DSH checks; skipped unless CONDUCTOR_HERDR_LIVE=1",
+]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["conductor*"]
