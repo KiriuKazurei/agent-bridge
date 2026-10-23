@@ -10,3 +10,5 @@ build/
 .conductor/
 third_party/herdr/current/
 third_party/herdr/*.zip
+
+.run-data/

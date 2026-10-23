@@ -1,0 +1,6 @@
+- insert:
+    - id: conductor-dsh
+      name: conductor-dsh
+      config:
+        project: ''
+        maxActive: 4

@@ -4,17 +4,18 @@ from __future__ import annotations
 
 import json
 import re
+import hashlib
 from dataclasses import dataclass
 
 from conductor.errors import ConductorError
 from conductor.models import DELIVERY_BEGIN, DELIVERY_END, validate_delivery, validate_envelope
 
 REPORT_FORMAT = (
-    "完成后只追加一个交付块，不要加围栏标记以外的解释。"
-    "JSON 必须符合 Conductor delivery schema。\n"
-    f"{DELIVERY_BEGIN}\n"
-    '{"summary":"...","files":[],"diff_stat":"","commands":[],"checklist":[{"item":"...","ok":true}]}\n'
-    f"{DELIVERY_END}"
+    "完成所有操作后，将完整 UTF-8 JSON 写入 delivery_path；若工具支持，先写同目录临时文件再原子替换。"
+    "仅在全部操作结束后写最终交付，不要把草稿放到最终路径。"
+    "字段：task_id、attempt_id 必须使用本次标识；summary 为交付摘要；files 为改动路径数组；"
+    "diff_stat 为字符串；commands 为 command/exit_code/output_path 对象数组；"
+    "checklist 为 item/ok 对象数组。不要只在终端打印交付；不要读取或复用旧交付。"
 )
 
 
@@ -47,6 +48,7 @@ def render_prompt(envelope: dict) -> str:
         f"attempt_id: {envelope['attempt_id']}\n"
         f"executor: {envelope['executor']}\n"
         f"requirements: {requirements}\n\n"
+        f"delivery_path: {envelope.get('delivery_path', '')}\n\n"
         "## goal\n"
         f"{envelope['goal']}\n\n"
         "## scope\n"
@@ -70,6 +72,7 @@ def build_envelope(
     out_of_scope: str,
     acceptance_criteria: list[str],
     executor: str,
+    delivery_path: str | None = None,
 ) -> dict:
     envelope = {
         "task_id": task_id,
@@ -82,6 +85,8 @@ def build_envelope(
         "executor": executor,
         "report_format": REPORT_FORMAT,
     }
+    if delivery_path is not None:
+        envelope["delivery_path"] = delivery_path
     validate_envelope(envelope)
     return envelope
 
@@ -132,8 +137,9 @@ class HerdrPromptExecutor:
         self.launch_cmd = launch_cmd
         self.use_shell_launch = use_shell_launch
 
-    def agent_name(self, project_id: str, role: str = "exec") -> str:
-        return f"cond-{project_id[:8]}-{role}-{self.harness}"
+    def agent_name(self, project_id: str, role: str = "exec", run_id: str = "") -> str:
+        suffix = hashlib.sha256(f"{self.harness}:{run_id}".encode()).hexdigest()[:10]
+        return f"cond-{project_id[:8]}-{role[:4]}-{suffix}"
 
     def resolve_launch(self, ref: str) -> str:
         target = ref.split(":", 1)[1] if ":" in ref else ""
@@ -162,10 +168,10 @@ class HerdrPromptExecutor:
             harness=self.harness,
         )
 
-    def open_for(self, *, project_id: str, cwd: str, ref: str, role: str = "exec") -> WorkerHandle:
+    def open_for(self, *, project_id: str, cwd: str, ref: str, role: str = "exec", run_id: str = "") -> WorkerHandle:
         spec = WorkerSpec(
             workspace=f"cond-{project_id[:8]}",
-            agent_name=self.agent_name(project_id, role),
+            agent_name=self.agent_name(project_id, role, run_id),
             cwd=cwd,
             kind=self.kind,
             launch_cmd=self.resolve_launch(ref),
@@ -181,3 +187,6 @@ class HerdrPromptExecutor:
 
     def collect_text(self, handle: WorkerHandle) -> str:
         return self.herdr.read(handle.name)
+
+    def cancel(self, handle: WorkerHandle) -> None:
+        self.herdr.cancel(handle.name)

@@ -1,0 +1,23 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "from_task": {
+      "type": "string"
+    },
+    "to_task": {
+      "type": "string"
+    },
+    "edge_type": {
+      "type": "string",
+      "enum": [
+        "blocks",
+        "soft"
+      ]
+    }
+  },
+  "required": [
+    "from_task",
+    "to_task"
+  ]
+}

@@ -1,0 +1,66 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agent-bridge.local/schemas/task_envelope.json",
+  "title": "TaskEnvelope",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "task_id",
+    "attempt_id",
+    "requirement_ids",
+    "goal",
+    "scope",
+    "out_of_scope",
+    "acceptance_criteria",
+    "executor",
+    "report_format"
+  ],
+  "properties": {
+    "task_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "attempt_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "requirement_ids": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "goal": {
+      "type": "string",
+      "minLength": 1
+    },
+    "scope": {
+      "type": "string"
+    },
+    "out_of_scope": {
+      "type": "string"
+    },
+    "acceptance_criteria": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "executor": {
+      "type": "string",
+      "minLength": 1
+    },
+    "report_format": {
+      "type": "string",
+      "minLength": 1
+    },
+    "delivery_path": {
+      "type": "string",
+      "minLength": 1
+    }
+  }
+}

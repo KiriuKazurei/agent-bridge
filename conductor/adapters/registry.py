@@ -8,6 +8,9 @@ from conductor.adapters.intercom import IntercomAdapter
 from conductor.adapters.pi_executor import PiExecutorAdapter
 from conductor.adapters.workbuddy import WorkBuddyExecutorAdapter
 from conductor.errors import ConductorError
+from conductor.adapters.dsh_desktop import DshDesktopAdapter
+from pathlib import Path
+import shutil
 
 EXECUTORS = ("dsh", "pi", "workbuddy", "intercom")
 REVIEWERS = ("codex", "dsh", "pi", "workbuddy", "acp")
@@ -25,7 +28,7 @@ def ref_target(ref: str) -> str:
 
 
 class AdapterRegistry:
-    def __init__(self, herdr, config, intercom=None, acp_runner=None):
+    def __init__(self, herdr, config, intercom=None, acp_runner=None, project=None):
         self.herdr = herdr
         self.config = config
         self.executors = {
@@ -35,6 +38,7 @@ class AdapterRegistry:
             "intercom": IntercomAdapter(intercom),
         }
         self.acp = AcpValidator(acp_runner)
+        self.desktop = DshDesktopAdapter(Path(project or "."), config)
 
     def executor_names(self) -> list[str]:
         return list(EXECUTORS)
@@ -44,10 +48,19 @@ class AdapterRegistry:
 
     def executor_for(self, ref: str):
         prefix = ref_prefix(ref)
+        if ref == "dsh:desktop":
+            return self.desktop
         adapter = self.executors.get(prefix)
         if adapter is None:
             raise ConductorError("unknown_executor", f"没有执行器适配器: {prefix}")
         return adapter
+
+    def availability(self) -> dict:
+        return {"dsh:desktop": self.desktop.availability(),
+                "pi": {"available": bool(shutil.which(self.config.pi_launch.split()[0])), "verified": False},
+                "workbuddy": {"available": False, "reason": "未验证实际运行契约"},
+                "intercom": {"available": False, "reason": "未实现可恢复执行契约"},
+                "acp": {"available": self.acp.runner is not None, "verified": False}}
 
     def ensure_reviewer(self, ref: str) -> str:
         prefix = ref_prefix(ref)

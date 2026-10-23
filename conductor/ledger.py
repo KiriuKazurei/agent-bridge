@@ -189,6 +189,11 @@ class Ledger:
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA busy_timeout=5000")
         self._conn.executescript(SCHEMA)
+        # Additive migration: preserve all existing tasks, attempts and reviews.
+        for table, column in (("attempts", "runtime_json"), ("reviews", "source_snapshot")):
+            columns = {row[1] for row in self._conn.execute(f"PRAGMA table_info({table})")}
+            if column not in columns:
+                self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} TEXT NOT NULL DEFAULT '{{}}'")
         now = utcnow()
         from conductor.context import project_id_for
 
@@ -286,8 +291,8 @@ class Ledger:
             self._inflight.discard(key)
 
     def wait_result(self, owner_scope: str, request_id: str, timeout: float = 30) -> dict:
-        deadline = time.time() + timeout
-        while time.time() < deadline:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
             with self._lock:
                 row = self._conn.execute(
                     "SELECT result_json, payload_hash FROM brain_requests WHERE owner_scope=? AND request_id=?",
@@ -527,6 +532,10 @@ class Ledger:
                 for task in tasks:
                     self._replace_links_unlocked(task)
                 for edge in edges:
+                    for task_id in (edge["from_task"], edge["to_task"]):
+                        task = self.get_task(task_id)
+                        if task and task["owner_brain_id"] != owner_brain_id:
+                            raise ConductorError("not_owner", "修改依赖需要任务所有权")
                     self._insert_edge_unlocked(edge)
                 node_ids = [row["task_id"] for row in self._tasks_unlocked()]
                 pairs = [(edge["from_task"], edge["to_task"]) for edge in self._edges_unlocked()]
@@ -579,9 +588,11 @@ class Ledger:
         if existing["project_id"] != self.project_id:
             raise ConductorError("invalid_args", "task_id 已被其他项目占用")
         current = self._task_from_row(existing)
+        if current["owner_brain_id"] != owner_brain_id and not self.has_handoff(owner_brain_id, task["task_id"]):
+            raise ConductorError("not_owner", "修改计划需要任务所有权或交接")
         current_sig = self._task_signature(current)
         if current_sig != signature:
-            if current["status"] != "pending":
+            if current["status"] not in {"pending", "ready"}:
                 raise ConductorError("plan_drift", f"任务 {task['task_id']} 已离开 pending，不能修改范围")
             self._conn.execute(
                 """
@@ -614,9 +625,9 @@ class Ledger:
             ).fetchall()
         ]
         desired = sorted(set(task["requirement_ids"]))
-        if existing["status"] != "pending" and current_links != desired:
+        if existing["status"] not in {"pending", "ready"} and current_links != desired:
             raise ConductorError("plan_drift", f"任务 {task['task_id']} 已离开 pending，不能修改需求关联")
-        if existing["status"] != "pending" and current_links == desired:
+        if existing["status"] not in {"pending", "ready"} and current_links == desired:
             return
         for requirement_id in desired:
             row = self._conn.execute(
@@ -650,7 +661,7 @@ class Ledger:
             return
         for task_id in (edge["from_task"], edge["to_task"]):
             status = self._conn.execute("SELECT status FROM tasks WHERE task_id=?", (task_id,)).fetchone()["status"]
-            if status != "pending":
+            if status not in {"pending", "ready"}:
                 raise ConductorError("plan_drift", f"任务 {task_id} 已离开 pending，不能新增依赖")
         edge_id = f"e-{edge['from_task']}-{edge['to_task']}-{edge['edge_type']}"
         self._conn.execute(
@@ -688,6 +699,8 @@ class Ledger:
                     ]
                     if all(source in accepted for source in sources):
                         promoted.append(task["task_id"])
+                    else:
+                        self._conn.execute("UPDATE tasks SET status='pending', updated_at=? WHERE task_id=?", (now, task["task_id"]))
                 continue
             sources = [
                 edge["from_task"]
@@ -703,7 +716,7 @@ class Ledger:
                 promoted.append(task["task_id"])
         return promoted
 
-    def try_claim(self, task_id: str, token: str, single_worker: bool) -> None:
+    def try_claim(self, task_id: str, token: str, single_worker: bool, max_workers: int = 4, *, executor_ref: str = "", request_id: str = "") -> None:
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
@@ -714,25 +727,29 @@ class Ledger:
                     raise ConductorError("not_ready", f"任务 {task_id} 当前是 {row['status']}，不能派发")
                 if row["dispatch_claim"]:
                     raise ConductorError("worker_busy", "任务正在派发")
-                if single_worker:
-                    busy = self._conn.execute(
-                        """
-                        SELECT COUNT(*) AS c FROM tasks
-                        WHERE project_id=? AND status IN ('dispatched', 'running', 'blocked')
-                        """,
-                        (self.project_id,),
-                    ).fetchone()["c"]
-                    if busy:
-                        raise ConductorError("worker_busy", "已有工人在执行，MVP 同时只跑一个任务")
+                busy = self._conn.execute(
+                    """
+                    SELECT COUNT(*) AS c FROM tasks
+                    WHERE project_id=? AND status IN ('dispatched', 'running', 'blocked', 'cancelling')
+                    """,
+                    (self.project_id,),
+                ).fetchone()["c"]
+                if busy >= (1 if single_worker else max_workers):
+                    raise ConductorError("worker_busy", "执行槽位已满")
                 updated = self._conn.execute(
                     """
-                    UPDATE tasks SET dispatch_claim=?, updated_at=?
+                    UPDATE tasks SET dispatch_claim=?, status='dispatched', updated_at=?
                     WHERE task_id=? AND status='ready' AND dispatch_claim IS NULL
                     """,
                     (token, utcnow(), task_id),
                 )
                 if updated.rowcount != 1:
                     raise ConductorError("worker_busy", "任务正在派发")
+                latest = self._conn.execute("SELECT * FROM attempts WHERE task_id=? ORDER BY seq DESC LIMIT 1", (task_id,)).fetchone()
+                if not latest or latest["status"] != "queued":
+                    seq = (latest["seq"] if latest else 0) + 1
+                    self._conn.execute("INSERT INTO attempts(attempt_id, task_id, seq, request_id, executor_ref, prompt_snapshot, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, '', 'prepared', ?, ?)",
+                                       (f"{task_id}-a{seq}", task_id, seq, request_id, executor_ref or row["executor"], utcnow(), utcnow()))
                 self._conn.commit()
             except Exception:
                 self._conn.rollback()
@@ -859,8 +876,7 @@ class Ledger:
                 current = self._conn.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
                 if current is None or current["dispatch_claim"] != token:
                     raise ConductorError("worker_busy", "派发锁已失效")
-                transition(current["status"], "dispatched")
-                transition("dispatched", "running")
+                transition(current["status"], "running")
                 now = utcnow()
                 existing = self._conn.execute(
                     "SELECT attempt_id FROM attempts WHERE attempt_id=?",
@@ -924,35 +940,19 @@ class Ledger:
         return task
 
     def save_delivery(self, attempt_id: str, delivery: dict) -> str:
-        delivery_id = f"del-{attempt_id}"
-        with self._lock:
-            self._conn.execute(
-                """
-                INSERT OR REPLACE INTO deliveries(
-                  delivery_id, attempt_id, summary, files_json, diff_stat,
-                  command_refs_json, checklist_json, raw_json, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    delivery_id,
-                    attempt_id,
-                    delivery["summary"],
-                    dumps(delivery["files"]),
-                    delivery["diff_stat"],
-                    dumps(delivery["commands"]),
-                    dumps(delivery["checklist"]),
-                    dumps(delivery),
-                    utcnow(),
-                ),
-            )
-            self._conn.execute(
-                "UPDATE attempts SET status='completed', updated_at=? WHERE attempt_id=?",
-                (utcnow(), attempt_id),
-            )
-            self._conn.commit()
-        raw_path = self.root / "artifacts" / f"{attempt_id}.json"
-        raw_path.write_text(dumps(delivery), encoding="utf-8")
-        return delivery_id
+        with self._lock, self._conn:
+            row = self._conn.execute("SELECT * FROM attempts WHERE attempt_id=?", (attempt_id,)).fetchone()
+            if row is None:
+                raise ConductorError("not_found", "attempt 不存在")
+            task = self._conn.execute("SELECT status FROM tasks WHERE task_id=?", (row["task_id"],)).fetchone()
+            latest = self.latest_attempt(row["task_id"])
+            if latest["attempt_id"] != attempt_id or task["status"] not in {"running", "blocked", "dispatched"}:
+                raise ConductorError("stale_delivery", "任务已停止或交付不属于当前尝试")
+            self._conn.execute("INSERT OR IGNORE INTO deliveries(delivery_id, attempt_id, summary, files_json, diff_stat, command_refs_json, checklist_json, raw_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                ("del-"+attempt_id, attempt_id, delivery["summary"], dumps(delivery["files"]), delivery["diff_stat"], dumps(delivery["commands"]), dumps(delivery["checklist"]), dumps(delivery), utcnow()))
+            self._conn.execute("UPDATE attempts SET status='completed', updated_at=? WHERE attempt_id=?", (utcnow(), attempt_id))
+            self._conn.execute("UPDATE tasks SET status='completed', dispatch_claim=NULL, blocked_reason=NULL, updated_at=? WHERE task_id=?", (utcnow(), row["task_id"]))
+        return "del-" + attempt_id
 
     def get_delivery_by_attempt(self, attempt_id: str) -> dict | None:
         with self._lock:
@@ -970,36 +970,17 @@ class Ledger:
             return None
         delivery = self.get_delivery_by_attempt(attempt["attempt_id"])
         if delivery is None:
-            attempts = self.list_attempts(task_id)
-            for item in reversed(attempts):
-                delivery = self.get_delivery_by_attempt(item["attempt_id"])
-                if delivery is not None:
-                    return item, delivery
             return None
         return attempt, delivery
 
     def insert_review(self, fields: dict) -> dict:
         now = utcnow()
-        with self._lock:
-            self._conn.execute(
-                """
-                INSERT INTO reviews(
-                  review_id, task_id, attempt_id, reviewer_ref, status,
-                  findings_json, evidence_json, draft_text, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, '[]', '[]', ?, ?, ?)
-                """,
-                (
-                    fields["review_id"],
-                    fields["task_id"],
-                    fields["attempt_id"],
-                    fields["reviewer_ref"],
-                    fields["status"],
-                    fields.get("draft_text"),
-                    now,
-                    now,
-                ),
-            )
-            self._conn.commit()
+        with self._lock, self._conn:
+            changed = self._conn.execute("UPDATE tasks SET status='in_review', updated_at=? WHERE task_id=? AND status='completed'", (now, fields["task_id"]))
+            if changed.rowcount != 1:
+                raise ConductorError("review_state", "任务已不在 completed 状态")
+            self._conn.execute("INSERT INTO reviews(review_id, task_id, attempt_id, reviewer_ref, status, findings_json, evidence_json, draft_text, source_snapshot, created_at, updated_at) VALUES (?, ?, ?, ?, ?, '[]', '[]', ?, ?, ?, ?)",
+                (fields["review_id"], fields["task_id"], fields["attempt_id"], fields["reviewer_ref"], fields["status"], fields.get("draft_text"), fields["source_snapshot"], now, now))
         return self.get_review(fields["review_id"])
 
     def get_review(self, review_id: str) -> dict | None:
@@ -1042,22 +1023,16 @@ class Ledger:
         return [self.get_review(row["review_id"]) for row in rows]
 
     def finish_review(self, review_id: str, status: str, findings: list, evidence: list) -> dict:
-        with self._lock:
-            self._conn.execute(
-                """
-                UPDATE reviews
-                SET status=?, findings_json=?, evidence_json=?, updated_at=?
-                WHERE review_id=? AND status='pending'
-                """,
-                (status, dumps(findings), dumps(evidence), utcnow(), review_id),
-            )
-            if self._conn.execute("SELECT changes()").fetchone()[0] != 1:
-                self._conn.commit()
+        with self._lock, self._conn:
+            review = self.get_review(review_id)
+            if not review or review["status"] != "pending":
                 raise ConductorError("review_state", "没有待提交的验收记录")
-            self._conn.commit()
-        review = self.get_review(review_id)
-        assert review is not None
-        return review
+            target = "accepted" if status == "passed" else "rework"
+            changed = self._conn.execute("UPDATE tasks SET status=?, blocked_reason=NULL, updated_at=? WHERE task_id=? AND status='in_review'", (target, utcnow(), review["task_id"]))
+            if changed.rowcount != 1:
+                raise ConductorError("review_state", "任务状态已变化")
+            self._conn.execute("UPDATE reviews SET status=?, findings_json=?, evidence_json=?, updated_at=? WHERE review_id=? AND status='pending'", (status, dumps(findings), dumps(evidence), utcnow(), review_id))
+        return self.get_review(review_id)
 
     def add_handoff(self, from_brain_id: str, to_brain_id: str, task_id: str | None) -> dict:
         handoff_id = "h-" + uuid.uuid4().hex[:12]
@@ -1069,6 +1044,10 @@ class Ledger:
                 """,
                 (handoff_id, self.project_id, from_brain_id, to_brain_id, task_id, utcnow()),
             )
+            if task_id:
+                self._conn.execute("UPDATE tasks SET owner_brain_id=? WHERE task_id=?", (to_brain_id, task_id))
+            else:
+                self._conn.execute("UPDATE tasks SET owner_brain_id=? WHERE project_id=?", (to_brain_id, self.project_id))
             self._conn.commit()
         return {
             "handoff_id": handoff_id,
@@ -1083,9 +1062,10 @@ class Ledger:
                 """
                 SELECT handoff_id FROM handoffs
                 WHERE project_id=? AND to_brain_id=? AND (task_id IS NULL OR task_id=?)
+                AND ? = (SELECT owner_brain_id FROM tasks WHERE task_id=?)
                 LIMIT 1
                 """,
-                (self.project_id, to_brain_id, task_id),
+                (self.project_id, to_brain_id, task_id, to_brain_id, task_id),
             ).fetchone()
         return row is not None
 

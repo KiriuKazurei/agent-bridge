@@ -1,6 +1,7 @@
 from conductor.errors import ConductorError
 
 from tests.conftest import EVIDENCE, chain_plan, make_backend, make_gateway
+import pytest
 
 
 def test_read_only_and_handoff(project):
@@ -80,3 +81,23 @@ def test_cancel_running_task(gateway):
         assert exc.code == "not_ready"
     else:
         raise AssertionError("已取消任务不能再派发")
+
+
+def test_other_brain_cannot_replan_and_handoff_revokes_previous_owner(project):
+    owner = make_gateway(project)
+    owner.plan_apply("p", "v1", **chain_plan())
+    other = make_gateway(project, owner="other", session_id="other")
+    body = chain_plan(); body["tasks"][1]["title"] = "stolen"
+    with pytest.raises(ConductorError) as caught:
+        other.plan_apply("steal", "v2", **body)
+    assert caught.value.code == "not_owner"
+    owner.handoff("h", "codex", "other", "other", "t1")
+    with pytest.raises(ConductorError):
+        owner.dispatch("old-owner", "t1")
+
+
+def test_unstarted_ready_tasks_can_be_replanned(gateway):
+    gateway.plan_apply("p", "v1", **chain_plan())
+    body = chain_plan(); body["tasks"][0]["title"] = "revised before dispatch"
+    gateway.plan_apply("p2", "v2", **body)
+    assert gateway.ledger.get_task("t1")["title"] == "revised before dispatch"

@@ -10,6 +10,7 @@ import traceback
 from conductor.context import BrainContext
 from conductor.errors import ConductorError
 from conductor.gateway import build_gateway
+from conductor.models import load_schema, validate_schema
 
 PROTOCOL = "2024-11-05"
 
@@ -128,12 +129,26 @@ TOOLS = [
         ["request_id", "to_host", "to_owner", "to_session_id"],
     ),
     ("conductor_audit_export", "导出需求到验收的 Markdown 审计。", {}, []),
+    ("conductor_wait", "有界等待原任务；超时不取消、不重新派发。",
+     {"task_ids": {"type": "array", "minItems": 1, "items": {"type": "string"}},
+      "timeout_seconds": {"type": "integer"}}, ["task_ids"]),
+    ("conductor_reconcile", "恢复观察原尝试，处理派发前崩溃；不会重派。",
+     {"task_id": {"type": "string"}}, ["task_id"]),
+    ("conductor_approval_inbox", "读取发给当前主控父聊天的审批。收到请求后向用户展示完整 action 并等待明确决定，不得自行批准。", {}, []),
+    ("conductor_approval_decide", "仅在用户明确回复本次动作的允许/拒绝后提交决定；不代表原生已执行。禁止根据任务授权推断提权授权。",
+     {"approval_id": {"type": "string"}, "fingerprint": {"type": "string"},
+      "outcome": {"type": "string", "enum": ["allowed-once", "rejected"]},
+      "user_reply": {"type": "string"}}, ["approval_id", "fingerprint", "outcome", "user_reply"]),
 ]
 
 
 def tool_specs() -> list[dict]:
     specs = []
     for name, description, properties, required in TOOLS:
+        properties = dict(properties)
+        for key in ("requirements", "tasks", "edges", "evidence", "findings"):
+            if key in properties:
+                properties[key] = {"type": "array", "items": load_schema(key + ".json")}
         specs.append(
             {
                 "name": name,
@@ -169,7 +184,24 @@ class ConductorMcp:
             "conductor_cancel": self._cancel,
             "conductor_handoff": self._handoff,
             "conductor_audit_export": self._audit,
+            "conductor_wait": lambda a: self.gateway.wait(a["task_ids"], a.get("timeout_seconds", 30)),
+            "conductor_reconcile": lambda a: self.gateway.reconcile(a["task_id"]),
+            "conductor_approval_inbox": self._approval_inbox,
+            "conductor_approval_decide": self._approval_decide,
         }
+
+    def _approval_inbox(self, _arguments):
+        self.gateway._need_connect()
+        return {"approvals": self.gateway.approvals.list(parent_brain_id=self.gateway.context.brain_id)}
+
+    def _approval_decide(self, arguments):
+        self.gateway._need_write()
+        reply = arguments["user_reply"].strip()
+        if not reply or len(reply) > 8192:
+            raise ConductorError("invalid_args", "必须记录用户对本次动作的明确回复")
+        return self.gateway.approvals.decide(arguments["approval_id"], arguments["fingerprint"], arguments["outcome"],
+            actor={"kind": "parent-chat", "brain_id": self.gateway.context.brain_id, "user_reply": reply},
+            parent_brain_id=self.gateway.context.brain_id)
 
     def handle(self, message: dict) -> dict | None:
         if not isinstance(message, dict):
@@ -185,7 +217,7 @@ class ConductorMcp:
                 "result": {
                     "protocolVersion": PROTOCOL,
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "conductor", "version": "0.1.0"},
+                    "serverInfo": {"name": "conductor", "version": "0.2.0"},
                 },
             }
         if method == "ping":
@@ -303,6 +335,7 @@ def _check_arguments(name: str, arguments: dict) -> None:
         raise ConductorError("invalid_args", "arguments 必须是对象")
     spec = next(item for item in tool_specs() if item["name"] == name)
     schema = spec["inputSchema"]
+    validate_schema(schema, arguments, name)
     extra = sorted(set(arguments) - set(schema["properties"]))
     if extra:
         raise ConductorError("unknown_field", "未知字段: " + ", ".join(extra))

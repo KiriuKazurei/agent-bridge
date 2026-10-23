@@ -1,11 +1,14 @@
 # Windows 环境核对清单
 
+> 下列勾选保留为 0.1 原型阶段的机器记录。0.2.0 的真实验收以 [TESTING.md](TESTING.md) 和 [DSH Desktop 插件说明](../plugins/conductor-dsh/README.md) 为准：Desktop 已安装不能用 `PATH` 中是否存在 `dsh` 判断；不要求为桌面路径安装替代 CLI。未验证的旧勾选不能作为新版本实机通过证据。
+
 这一份是人工验收清单。自动化测试默认使用假的 Herdr，不会要求本机已经安装 Herdr 或 DSH。要把真实工人跑起来，再逐项打勾。
 
 ## Herdr
 
-- [x] 项目内已放置 Herdr stable `v0.9.5`：`third_party/herdr/current/herdr.exe`（含同目录的 ConPTY 运行时）。版本和校验写在 `third_party/herdr/pin.json`。这不是用户目录里的全局安装。
-- [ ] `third_party\herdr\current\herdr.exe version` 能打印版本。
+- [x] 项目内已放置 Herdr stable `v0.9.5`：`third_party/herdr/current/herdr.exe`。`herdr --version` 输出 `herdr 0.9.5`。
+- [x] `herdr server` 已能在本机跑起来，并建好工作区 `conductor` / 标签 `bridge` / 窗格 `shell` 与 `dsh`。
+- [ ] 安装 DSH 后，在右窗格执行 `dsh headless`，确认 `herdr agent list` 能看到 `working` / `idle`。
 - [ ] 启动 `herdr` 后，本机 session 在客户端关掉窗口后仍然活着。
 - [ ] 创建一个 workspace，确认能看到 pane id。把该 id 写入目标项目 `.conductor/config.toml` 的 `herdr_pane`。
 - [ ] `herdr agent list` 能在另一个终端返回，不需要 Conductor 参与。

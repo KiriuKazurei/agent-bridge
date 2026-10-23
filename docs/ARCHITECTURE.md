@@ -1,40 +1,17 @@
-"""Conductor 架构说明。
+# Conductor 架构
 
-Conductor 是独立于 Herdr 的编排服务。Herdr 只负责 pane 和 agent 的生命周期；需求、任务 DAG、派发幂等和验收账本都在项目目录的 `.conductor/ledger.db`。
-"""
+主控通过 stdio MCP 维护需求、任务 DAG、派发和验收；Conductor 使用项目 SQLite 账本与原生执行器适配器；Herdr 负责 CLI 终端生命周期，DSH Desktop 由独立 Cordis 插件接入。
 
-# 角色
+完整的分层、接口、执行策略和验收门禁见 [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md)。测试入口与当前结论见 [TESTING.md](TESTING.md)。
 
-- **主控（Brain）** 通过 stdio MCP 维护需求、拆任务、派发和跟踪。主控可以发起验收，但不能靠执行器的 `completed` 把任务写成 `accepted`。
-- **执行器（Executor）** 在 Herdr pane 里干活。MVP 默认是 DSH。Pi、WorkBuddy 和可选的 Agent Intercom 走同一套适配器注册表。
-- **验收者（Reviewer）** 默认是 `codex:default`（主控当前会话提交结论）。也可以指定 `codex:pane`、`dsh:`、`pi:`、`workbuddy:` 或 `acp:`。验收 harness 必须和执行 harness 不同。
-- **运行时** 是本机 Herdr。Windows 使用官方 stable 构建。Conductor 不 fork Herdr。
+核心边界：
 
-# 状态
-
-`pending` 会在硬依赖都 `accepted` 之后变成 `ready`。`dispatch` 把 `ready` 收成 `running`。执行器交付被解析后变成 `completed`。只有 `review_submit accept` 才能进入 `accepted`，并解锁下游。`reject` 进入 `rework`，`rework` 工具再开一个 attempt 并回到 `ready`。
-
-`completed` 不是 `accepted`。
-
-# 幂等
-
-每次变更都带 `request_id`。同一主控范围内，相同内容返回原结果；不同内容直接拒绝。进程崩溃后留下的空结果不会自动再执行。
-
-# 多主控
-
-启动参数里的项目路径、host、owner 和 session 不能被工具参数改写。`access=project_read_only` 只能读。另一个可写主控要派发或验收别人的任务，必须先有 `handoff`。读操作可以看到同项目的图和历史。
-
-# 信任边界
-
-账本是同一 Windows 用户下的 SQLite 文件。Conductor 不声称能挡住同用户的恶意进程。MCP 不提供任意 shell。只有 `review_commands` 里逐字列出的命令，才会在证据带 `execute: true` 时代为运行。
-
-# 目录
-
-```text
-<project>/.conductor/config.toml
-<project>/.conductor/ledger.db
-<project>/.conductor/artifacts/
-<project>/.conductor/plans/
-```
-
-适配器代码在 `conductor/adapters/`。DSH 不会挂载这份 MCP。
+- 先建立持久化 attempt 和运行占位，再发送；未知结果不自动重放。
+- 单任务交付通过独立文件关联 task/attempt，并等执行结束后收取。completed 不等于 accepted。
+- Git 项目使用任务 worktree，非 Git 维持单写者；依赖结果进入下游基线。
+- 验收由主控提交，核对实际证据和源码指纹；整改携带 findings。
+- 取消确认执行结束后才释放运行槽；unknown 保留占位。
+- 面板、MCP 和 CLI 使用同一业务核心及账本；面板提供后台观察，不另建状态机。
+- Rust / Qt Widgets 原生壳复用该核心，提供任务/需求/依赖/交付与审批页面。审批落同一 SQLite 表，按任务主控会话路由，桌面与父聊天共享单次决定；见 [APPROVAL_BRIDGE.md](APPROVAL_BRIDGE.md)。DSH 实际提权仍等待用户新增插件接入。
+- 文件队列/SQLite 是同用户协作边界，不宣称 OS 沙箱。原生工具和审批仍由各 Harness 管理。
+- 旧账本采用增量字段迁移，旧执行不自动重播；已有模型和启动配置不被脚本整份覆盖。

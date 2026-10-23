@@ -1,6 +1,7 @@
 """ACP validator reviewer. It drafts a review; the brain still submits the verdict."""
 
 from __future__ import annotations
+from conductor.errors import ConductorError
 
 
 class AcpValidator:
@@ -11,5 +12,5 @@ class AcpValidator:
 
     def run(self, brief: str) -> dict:
         if self.runner is None:
-            return {"draft": brief, "spawned": False}
+            raise ConductorError("reviewer_unavailable", "ACP runner 未配置")
         return {"draft": self.runner(brief), "spawned": True}

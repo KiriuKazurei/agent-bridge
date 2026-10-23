@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 import tomllib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 
 from conductor.models import ROOT
 
 DEFAULT_CONFIG = """\
-default_executor = "dsh:profile=headless"
+default_executor = "dsh:desktop"
 default_reviewer = "codex:default"
 rework_limit = 1
-single_active_worker = true
+single_active_worker = false
+max_active_workers = 4
+workspace_mode = "worktree"
 herdr_bin = "herdr"
 herdr_pane = ""
 dsh_agent_kind = "dsh"
@@ -30,10 +32,16 @@ review_commands = []
 
 @dataclass
 class ConductorConfig:
-    default_executor: str = "dsh:profile=headless"
+    default_executor: str = "dsh:desktop"
     default_reviewer: str = "codex:default"
     rework_limit: int = 1
-    single_active_worker: bool = True
+    single_active_worker: bool = False
+    max_active_workers: int = 4
+    workspace_mode: str = "worktree"
+    dsh_exchange_dir: str = ""
+    dsh_session_id: str = ""
+    dsh_provider: str = ""
+    dsh_model: str = ""
     herdr_bin: str = "herdr"
     herdr_pane: str | None = None
     dsh_agent_kind: str = "dsh"
@@ -53,6 +61,8 @@ class ConductorConfig:
             "default_reviewer": self.default_reviewer,
             "rework_limit": self.rework_limit,
             "single_active_worker": self.single_active_worker,
+            "max_active_workers": self.max_active_workers,
+            "workspace_mode": self.workspace_mode,
             "herdr_pane_configured": bool(self.herdr_pane),
             "review_commands": list(self.review_commands),
         }
@@ -73,23 +83,13 @@ def load_or_create_config(path: Path) -> ConductorConfig:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(DEFAULT_CONFIG, encoding="utf-8")
     data = tomllib.loads(path.read_text(encoding="utf-8"))
-    pane = data.get("herdr_pane") or ""
-    commands = data.get("review_commands") or []
-    return ConductorConfig(
-        default_executor=data.get("default_executor", "dsh:profile=headless"),
-        default_reviewer=data.get("default_reviewer", "codex:default"),
-        rework_limit=int(data.get("rework_limit", 1)),
-        single_active_worker=bool(data.get("single_active_worker", True)),
-        herdr_bin=data.get("herdr_bin", "herdr"),
-        herdr_pane=pane or None,
-        dsh_agent_kind=data.get("dsh_agent_kind", "dsh"),
-        dsh_launch=data.get("dsh_launch", "dsh headless"),
-        dsh_use_shell_launch=bool(data.get("dsh_use_shell_launch", False)),
-        pi_agent_kind=data.get("pi_agent_kind", "pi"),
-        pi_launch=data.get("pi_launch", "pi"),
-        pi_use_shell_launch=bool(data.get("pi_use_shell_launch", False)),
-        workbuddy_agent_kind=data.get("workbuddy_agent_kind", "workbuddy"),
-        workbuddy_launch=data.get("workbuddy_launch", "workbuddy"),
-        workbuddy_use_shell_launch=bool(data.get("workbuddy_use_shell_launch", False)),
-        review_commands=[str(item) for item in commands],
-    )
+    known = {item.name for item in fields(ConductorConfig)}
+    config = ConductorConfig(**{key: value for key, value in data.items() if key in known})
+    if config.workspace_mode not in {"worktree", "shared"}:
+        raise ValueError("workspace_mode must be worktree or shared")
+    if isinstance(config.max_active_workers, bool) or not isinstance(config.max_active_workers, int) or not 1 <= config.max_active_workers <= 32:
+        raise ValueError("max_active_workers must be 1-32")
+    if not isinstance(config.single_active_worker, bool) or not isinstance(config.review_commands, list):
+        raise ValueError("invalid single_active_worker or review_commands")
+    config.herdr_pane = config.herdr_pane or None
+    return config

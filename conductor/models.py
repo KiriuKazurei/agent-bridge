@@ -5,20 +5,21 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from importlib.resources import files
 from datetime import datetime, timezone
 from pathlib import Path
 
 from conductor.errors import ConductorError
 
 ROOT = Path(__file__).resolve().parents[1]
-SCHEMA_DIR = ROOT / "schemas"
+SCHEMA_DIR = files("conductor").joinpath("schemas")
 
 ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 REQUEST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,79}$")
 PRIORITIES = {"p0", "p1", "p2", "p3"}
 REQUIREMENT_STATUSES = {"draft", "active", "done", "cancelled"}
 
-ACTIVE_RUNTIME = {"dispatched", "running", "blocked"}
+ACTIVE_RUNTIME = {"dispatched", "running", "blocked", "cancelling"}
 TERMINAL_TASK = {"accepted", "cancelled"}
 
 DELIVERY_BEGIN = "CONDUCTOR_DELIVERY"
@@ -78,9 +79,9 @@ def validate_schema(schema: dict, data, label: str) -> None:
         raise ConductorError("invalid_args", f"{label} 不在允许枚举内")
     if data is None:
         return
-    if schema.get("type") == "string" and "minLength" in schema and len(data) < schema["minLength"]:
+    if isinstance(data, str) and "minLength" in schema and len(data) < schema["minLength"]:
         raise ConductorError("invalid_args", f"{label} 过短")
-    if schema.get("type") == "object":
+    if isinstance(data, dict):
         props = schema.get("properties", {})
         if schema.get("additionalProperties") is False:
             extra = sorted(set(data) - set(props))
@@ -92,7 +93,7 @@ def validate_schema(schema: dict, data, label: str) -> None:
         for key, prop in props.items():
             if key in data:
                 validate_schema(prop, data[key], f"{label}.{key}")
-    if schema.get("type") == "array":
+    if isinstance(data, list):
         if "minItems" in schema and len(data) < schema["minItems"]:
             raise ConductorError("invalid_args", f"{label} 至少需要 {schema['minItems']} 项")
         item_schema = schema.get("items")

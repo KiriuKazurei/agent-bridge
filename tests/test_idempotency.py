@@ -5,6 +5,7 @@ from conductor.idempotency import IdempotencyStore
 from conductor.models import payload_hash
 
 from tests.conftest import chain_plan
+import pytest
 
 
 def test_same_request_replays_without_applying_again(gateway):
@@ -77,3 +78,53 @@ def test_concurrent_same_request_runs_effect_once(project):
     assert errors == []
     assert counter["n"] == 1
     assert results == [{"n": 1}, {"n": 1}]
+
+
+def test_delivered_timeout_preserves_attempt_and_prevents_new_dispatch(gateway, backend):
+    gateway.plan_apply("p", "v1", **chain_plan())
+    backend.producer = None
+    original = backend.prompt
+    def ambiguous(name, prompt):
+        original(name, prompt)
+        raise ConductorError("runtime_failed", "response lost after delivery")
+    backend.prompt = ambiguous
+    with pytest.raises(ConductorError) as caught:
+        gateway.dispatch("d", "t1")
+    assert caught.value.code == "dispatch_unknown"
+    assert len(gateway.ledger.list_attempts("t1")) == 1
+    with pytest.raises(ConductorError):
+        gateway.dispatch("different-request", "t1")
+    assert sum(len(w["prompts"]) for w in backend.workers.values()) == 1
+
+
+def test_single_slot_is_reserved_before_external_prompt(gateway, backend):
+    from tests.conftest import requirement, task
+    gateway.plan_apply("p", "v1", [requirement()], [task("a", "A", ["req-1"]), task("b", "B", ["req-1"])], [])
+    entered, release = threading.Event(), threading.Event()
+    original = backend.prompt
+    def delayed(name, text):
+        entered.set()
+        assert release.wait(5)
+        return original(name, text)
+    backend.prompt = delayed
+    errors = []
+    def first():
+        try: gateway.dispatch("d-a", "a")
+        except Exception as exc: errors.append(exc)
+    thread = threading.Thread(target=first)
+    thread.start()
+    try:
+        assert entered.wait(5)
+        with pytest.raises(ConductorError) as caught:
+            gateway.dispatch("d-b", "b")
+        assert caught.value.code == "worker_busy"
+    finally:
+        release.set(); thread.join(5)
+    assert not errors
+
+
+def test_crash_before_prompt_is_reconciled_without_replay(gateway):
+    gateway.plan_apply("p", "v1", **chain_plan())
+    gateway.ledger.try_claim("t1", "crashed-owner", True)
+    assert gateway.reconcile("t1")["tasks"][0]["status"] == "failed"
+    assert gateway.ledger.latest_attempt("t1")["status"] == "failed"

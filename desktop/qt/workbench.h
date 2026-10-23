@@ -1,0 +1,85 @@
+#pragma once
+#include <QtWidgets>
+#include <functional>
+#include "elidedlabel.h"
+
+class AgentTree : public QTreeWidget {
+protected:
+    void drawBranches(QPainter *painter, const QRect &rect, const QModelIndex &index) const override;
+public:
+    explicit AgentTree(QWidget *parent = nullptr);
+};
+
+class DependencyView : public QGraphicsView {
+    QGraphicsScene graphScene;
+    QByteArray signature;
+    QString selectedTask;
+    QPointF pressPosition;
+protected:
+    void mousePressEvent(QMouseEvent *event) override;
+    void mouseReleaseEvent(QMouseEvent *event) override;
+    void keyPressEvent(QKeyEvent *event) override;
+    void resizeEvent(QResizeEvent *event) override;
+public:
+    explicit DependencyView(QWidget *parent = nullptr);
+    std::function<void(QString)> taskSelected;
+    void setGraph(const QJsonArray &tasks, const QJsonArray &edges, const QString &focus);
+    void fit();
+    int nodeCount() const;
+    int edgeCount() const;
+};
+
+class Workbench : public QWidget {
+    QJsonObject state, loadedDetail;
+    QJsonArray taskModels, agentModels, edgeModels;
+    QMap<QString, QJsonObject> tasksById;
+    QMap<QString, QTreeWidgetItem *> agentRows;
+    QMap<QString, QPushButton *> cards;
+    AgentTree *agents = new AgentTree;
+    QWidget *agentPane = nullptr;
+    QPushButton *agentToggle = new QPushButton;
+    QLabel *progressSummary = new QLabel;
+    int agentWidth = 280;
+    QLineEdit *search = new QLineEdit;
+    QComboBox *statusFilter = new QComboBox;
+    QCheckBox *history = new QCheckBox("历史尝试");
+    ElidedLabel *scopeLabel = new ElidedLabel, *selectionTitle = new ElidedLabel;
+    QLabel *empty = new QLabel;
+    QProgressBar *progress = new QProgressBar;
+    QScrollArea *cardScroll = new QScrollArea;
+    QWidget *cardHost = new QWidget;
+    QGridLayout *cardLayout = new QGridLayout;
+    QSplitter *split = new QSplitter;
+    QSplitter *lowerSplit = new QSplitter;
+    QTabWidget *lowerTabs = new QTabWidget;
+    QStackedWidget *lowerModes = new QStackedWidget;
+    QWidget *relationPane = nullptr, *inspectorPane = nullptr;
+    QTextBrowser *description = new QTextBrowser;
+    QPlainTextEdit *raw = new QPlainTextEdit;
+    DependencyView *dependency = new DependencyView;
+    QString selectedId, scopeId;
+    QByteArray renderedState, selectedVersion;
+    int columnCount = 0;
+    bool rebuilding = false;
+    bool compact = false;
+    void renderAgents();
+    void renderCards();
+    void layoutCards();
+    void adaptPanels();
+    void renderSelection();
+    void selectTask(const QString &id, bool reveal = false);
+    void scopeChanged(QTreeWidgetItem *item);
+    void resetScope();
+protected:
+    bool eventFilter(QObject *watched, QEvent *event) override;
+public:
+    explicit Workbench(QWidget *parent = nullptr);
+    std::function<void(QString)> taskSelected;
+    void setState(const QJsonObject &value);
+    void setTaskDetail(const QJsonObject &value);
+    QString selectedTaskId() const { return selectedId; }
+    int taskCount() const { return taskModels.size(); }
+    void toggleAgents();
+    bool agentsCollapsed() const { return agentPane->isHidden(); }
+    QJsonObject inspectInteractions();
+};

@@ -4,6 +4,11 @@ from __future__ import annotations
 
 import subprocess
 import threading
+import json
+import shlex
+import time
+import os
+from pathlib import Path
 
 from conductor.errors import ConductorError
 
@@ -48,6 +53,10 @@ class MemoryHerdrBackend:
     def notify(self, title: str, message: str) -> None:
         self.notifications.append((title, message))
 
+    def cancel(self, name: str) -> None:
+        self.calls.append(("cancel", name))
+        self.workers[name]["status"] = "idle"
+
 
 class CliHerdrBackend:
     """Subprocess adapter. Commands match Herdr's agent/pane CLI and are serialized."""
@@ -66,6 +75,8 @@ class CliHerdrBackend:
                     cwd=self.cwd,
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     timeout=timeout,
                     check=False,
                 )
@@ -78,18 +89,47 @@ class CliHerdrBackend:
             raise ConductorError("runtime_failed", detail or f"Herdr 退出码 {completed.returncode}")
         return completed.stdout
 
+    def _json(self, args: list[str]) -> dict:
+        try:
+            data = json.loads(self._run(args))
+            if "error" in data:
+                raise ConductorError("runtime_failed", str(data["error"]))
+            return data.get("result", data)
+        except (ValueError, TypeError) as exc:
+            raise ConductorError("runtime_protocol", "Herdr 未返回有效 JSON") from exc
+
     def ensure_worker(self, workspace, worker_name, kind, cwd, launch_cmd, use_shell_launch=False) -> str:
-        del workspace, cwd
-        if not self.pane_id:
-            raise ConductorError(
-                "herdr_pane_required",
-                "在 .conductor/config.toml 设置 herdr_pane，或导出 CONDUCTOR_HERDR_PANE",
-            )
+        agents = self._json(["agent", "list"]).get("agents", [])
+        existing = next((a for a in agents if a.get("name") == worker_name), None)
+        if existing:
+            if existing.get("agent_status") not in {"idle", "done"}:
+                raise ConductorError("worker_busy", "目标 Agent 尚未空闲")
+            return existing["pane_id"]
+        pane_id = self.pane_id
+        if not pane_id:
+            created = self._json(["workspace", "create", "--cwd", cwd, "--label", worker_name, "--no-focus"])
+            pane_id = created["root_pane"]["pane_id"]
+        else:
+            pane = self._json(["pane", "get", pane_id]).get("pane", {})
+            pane_cwd = pane.get("cwd")
+            if not pane_cwd or os.path.normcase(str(Path(pane_cwd).resolve())) != os.path.normcase(str(Path(cwd).resolve())):
+                raise ConductorError("workspace_mismatch", "固定 pane 与任务 cwd 不符；隔离运行请清空 herdr_pane")
         if use_shell_launch:
-            self._run(["pane", "run", self.pane_id, launch_cmd])
-            return self.pane_id
-        self._run(["agent", "start", worker_name, "--kind", kind, "--pane", self.pane_id])
-        return self.pane_id
+            self._run(["pane", "run", pane_id, launch_cmd])
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline:
+                candidates = self._json(["agent", "list"]).get("agents", [])
+                agent = next((a for a in candidates if a.get("pane_id") == pane_id), None)
+                if agent and agent.get("agent_status") in {"idle", "done"}:
+                    self._run(["agent", "rename", pane_id, worker_name])
+                    return pane_id
+                if agent and agent.get("agent_status") == "blocked":
+                    raise ConductorError("agent_blocked", "启动 Agent 需要用户决定")
+                time.sleep(.2)
+            raise ConductorError("agent_not_ready", "Agent 启动未就绪")
+        args = shlex.split(launch_cmd, posix=(os.name != "nt"))
+        self._json(["agent", "start", worker_name, "--kind", kind, "--pane", pane_id, *(["--", *args[1:]] if len(args) > 1 else [])])
+        return pane_id
 
     def prompt(self, name: str, text: str) -> str:
         self._run(["agent", "prompt", name, text])
@@ -99,18 +139,15 @@ class CliHerdrBackend:
         return self._run(["agent", "read", name, "--source", "recent-unwrapped"])
 
     def status(self, name: str) -> str:
-        text = self._run(["agent", "list"])
-        for line in text.splitlines():
-            if name not in line:
-                continue
-            lowered = line.lower()
-            for token in ("blocked", "working", "idle", "done"):
-                if token in lowered:
-                    return token
-        return "unknown"
+        agents = self._json(["agent", "list"]).get("agents", [])
+        target = next((a for a in agents if a.get("name") == name or a.get("pane_id") == name), None)
+        return (target.get("agent_status", "unknown") if target else "unknown")
+
+    def cancel(self, name: str) -> None:
+        self._run(["agent", "send-keys", name, "ctrl+c"])
 
     def notify(self, title: str, message: str) -> None:
         try:
-            self._run(["notify", title, message])
+            self._run(["notification", "show", title, "--body", message])
         except ConductorError:
             return

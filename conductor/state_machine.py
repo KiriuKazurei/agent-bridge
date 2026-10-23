@@ -3,6 +3,18 @@
 from conductor.errors import ConductorError
 
 ALLOWED = {
+    ("ready", "pending"),
+    ("dispatched", "blocked"),
+    ("dispatched", "failed"),
+    ("running", "failed"),
+    ("blocked", "failed"),
+    ("blocked", "ready"),
+    ("failed", "ready"),
+    ("failed", "cancelled"),
+    ("dispatched", "cancelling"),
+    ("running", "cancelling"),
+    ("blocked", "cancelling"),
+    ("cancelling", "cancelled"),
     ("pending", "ready"),
     ("pending", "cancelled"),
     ("ready", "dispatched"),

@@ -1,0 +1,188 @@
+"""Loopback task panel and optional native desktop approval service."""
+from __future__ import annotations
+
+import argparse
+import hmac
+import json
+import secrets
+import sys
+import os
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from importlib.resources import files
+from urllib.parse import urlparse, parse_qs
+
+from conductor.context import BrainContext
+from conductor.gateway import build_gateway
+from conductor.errors import ConductorError
+from conductor.workbench import build_workbench
+
+
+def create_server(gateway, port: int = 0, token: str | None = None, *, desktop=False):
+    token = token or secrets.token_urlsafe(32)
+    lock = threading.RLock()
+    plugin_token = secrets.token_urlsafe(32) if desktop else None
+    human_token = secrets.token_urlsafe(32) if desktop else None
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def send(self, status, data, content_type="application/json; charset=utf-8"):
+            body = data if isinstance(data, bytes) else json.dumps(data, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            # Check Host even on HTML to prevent DNS rebinding.
+            if self.headers.get("Host") not in {f"127.0.0.1:{self.server.server_port}", f"localhost:{self.server.server_port}"}:
+                return self.send(403, {"error": "host_rejected"})
+            parsed = urlparse(self.path)
+            if parsed.path == "/":
+                return self.send(200, files("conductor").joinpath("web/index.html").read_bytes(), "text/html; charset=utf-8")
+            auth = self.headers.get("Authorization", "")
+            role = self.role(auth)
+            if not role:
+                return self.send(401, {"error": "unauthorized"})
+            try:
+                with lock:
+                    if parsed.path == "/api/approval/context":
+                        return self.send(200, gateway.approvals.context(parse_qs(parsed.query).get("native_session_id", [""])[0]))
+                    if parsed.path == "/api/approval":
+                        return self.send(200, gateway.approvals.get(parse_qs(parsed.query).get("id", [""])[0]))
+                    if role == "plugin":
+                        return self.send(403, {"error": "plugin_scope_only"})
+                    if parsed.path == "/api/approvals":
+                        return self.send(200, {"approvals": gateway.approvals.list()})
+                    if parsed.path == "/api/state":
+                        graph = gateway.graph_get()
+                        approval_items = gateway.approvals.list()
+                        return self.send(200, {"graph": graph, "workbench": build_workbench(gateway, graph, approval_items), "capabilities": gateway.describe(),
+                            "approvals": approval_items, "project": str(gateway.context.project_path),
+                            "dsh": {"parent_session_id": gateway.config.dsh_session_id,
+                                    "provider": gateway.config.dsh_provider, "model": gateway.config.dsh_model}})
+                    if parsed.path == "/api/task":
+                        task_id = parse_qs(parsed.query).get("id", [""])[0]
+                        gateway.status(task_id)
+                        task = gateway._require_task(task_id)
+                        latest = gateway.ledger.latest_delivery(task_id)
+                        return self.send(200, {"task": task, "runtime": gateway._public_task(task)["runtime"],
+                            "attempts": gateway.ledger.list_attempts(task_id),
+                            "reviews": gateway.ledger.list_reviews(task_id), "delivery": latest[1] if latest else None})
+                return self.send(404, {"error": "not_found"})
+            except ConductorError as exc:
+                return self.send(409, exc.to_dict())
+            except Exception as exc:
+                return self.send(503, {"error": "state_unavailable", "message": str(exc)})
+
+        def role(self, auth):
+            for name, value in (("read", token), ("plugin", plugin_token), ("human", human_token)):
+                if value and hmac.compare_digest(auth, "Bearer " + value):
+                    return name
+            return None
+
+        def do_POST(self):
+            if self.headers.get("Host") not in {f"127.0.0.1:{self.server.server_port}", f"localhost:{self.server.server_port}"}:
+                return self.send(403, {"error": "host_rejected"})
+            if self.headers.get("Origin"):
+                return self.send(403, {"error": "browser_mutation_rejected"})
+            role = self.role(self.headers.get("Authorization", ""))
+            route = urlparse(self.path).path
+            expected = "human" if route == "/api/approvals/decide" else "plugin"
+            if not desktop or role != expected:
+                return self.send(403, {"error": "approval_scope_rejected"})
+            try:
+                size = int(self.headers.get("Content-Length", "0"))
+                if not 0 < size <= 65536 or self.headers.get("Content-Type", "").split(";")[0] != "application/json":
+                    return self.send(400, {"error": "invalid_body"})
+                data = json.loads(self.rfile.read(size))
+                if not isinstance(data, dict):
+                    raise ValueError("body must be an object")
+                with lock:
+                    if route == "/api/approvals/request":
+                        result = gateway.approvals.submit(data)
+                    elif route in {"/api/approvals/ack", "/api/approvals/decide"}:
+                        if set(data) != {"approval_id", "fingerprint", "outcome"}:
+                            raise ValueError("expected approval_id, fingerprint, outcome")
+                        if route.endswith("/decide"):
+                            result = gateway.approvals.decide(**data, actor={"kind": "desktop-human"})
+                        else:
+                            result = gateway.approvals.acknowledge(**data)
+                    else:
+                        return self.send(404, {"error": "not_found"})
+                return self.send(200, result)
+            except ConductorError as exc:
+                return self.send(409, exc.to_dict())
+            except (ValueError, TypeError, KeyError) as exc:
+                return self.send(400, {"error": "invalid_body", "message": str(exc)})
+            except Exception as exc:
+                return self.send(503, {"error": "approval_unavailable", "message": str(exc)})
+
+    server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    server.daemon_threads = True
+    server.plugin_token = plugin_token
+    server.human_token = human_token
+    return server, token, lock
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--project", required=True)
+    parser.add_argument("--port", type=int, default=8766)
+    parser.add_argument("--desktop", action="store_true")
+    args = parser.parse_args(argv)
+    context = BrainContext.create(args.project, host="codex", owner="panel-observer", session_id="panel",
+                                  access="project_read_only")
+    gateway = build_gateway(context)
+    gateway.connect()
+    server, token, lock = create_server(gateway, args.port, desktop=args.desktop)
+    descriptor = gateway.ledger.root / "approval-bridge.json"
+    instance = secrets.token_hex(16)
+    if args.desktop:
+        # Host discovery for the user's DSH plugin. This token cannot make a human decision.
+        with descriptor.open("x", encoding="utf-8") as stream:
+            json.dump({"version": 1, "instance": instance, "pid": os.getpid(),
+                "url": f"http://127.0.0.1:{server.server_port}", "token": server.plugin_token}, stream)
+        # stdin closure means the Rust owner exited; never stop native DSH tasks.
+        def owner_closed():
+            sys.stdin.buffer.read()
+            threading.Thread(target=server.shutdown, daemon=True).start()
+        threading.Thread(target=owner_closed, daemon=True).start()
+    stop = threading.Event()
+
+    def observe():
+        while not stop.wait(1):
+            try:
+                with lock:
+                    gateway._sync_all()
+            except Exception as exc:
+                print(f"observer: {exc}", flush=True)
+
+    observer = threading.Thread(target=observe, daemon=True)
+    observer.start()
+    print(f"http://127.0.0.1:{server.server_port}/#token={token}", flush=True)
+    if args.desktop:
+        print(server.human_token, flush=True)
+    try:
+        server.serve_forever()
+    finally:
+        stop.set()
+        observer.join(timeout=3)
+        server.server_close()
+        gateway.ledger.close()
+        if args.desktop:
+            try:
+                if json.loads(descriptor.read_text(encoding="utf-8"))["instance"] == instance:
+                    descriptor.unlink()
+            except (OSError, ValueError, KeyError):
+                pass
+
+
+if __name__ == "__main__":
+    main()

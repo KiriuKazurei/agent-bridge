@@ -6,6 +6,13 @@ import os
 import shlex
 import subprocess
 import uuid
+import json
+import time
+import hashlib
+from pathlib import Path
+
+from conductor.models import dumps, validate_delivery
+from conductor.workspaces import WorkspaceManager, snapshot
 
 from conductor.adapters.base import WorkerHandle, build_envelope, parse_delivery, render_prompt
 from conductor.adapters.herdr import CliHerdrBackend
@@ -26,7 +33,8 @@ from conductor.review.policy import (
 
 
 def default_command_runner(command: str, cwd: str) -> tuple[int, str]:
-    args = shlex.split(command, posix=(os.name != "nt"))
+    args = ([r"C:\Program Files\PowerShell\7\pwsh.exe", "-Command", command]
+            if os.name == "nt" else shlex.split(command))
     if not args:
         raise ConductorError("invalid_args", "空命令")
     completed = subprocess.run(
@@ -34,6 +42,8 @@ def default_command_runner(command: str, cwd: str) -> tuple[int, str]:
         cwd=cwd,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=120,
         check=False,
     )
@@ -59,8 +69,11 @@ class Gateway:
         self.registry = registry
         self.config = config
         self.command_runner = command_runner or default_command_runner
+        self.workspaces = WorkspaceManager(context.project_path, config.workspace_mode)
         self.connected = False
         self.idempotency = IdempotencyStore(ledger, context.owner_scope)
+        from conductor.approvals import ApprovalBroker
+        self.approvals = ApprovalBroker(self)
 
     def connect(self) -> dict:
         if self.context.session_binding != "user_bound" or not self.context.session_id:
@@ -72,11 +85,12 @@ class Gateway:
     def describe(self) -> dict:
         return {
             "server": "conductor",
-            "version": "0.1.0",
+            "version": "0.2.0",
             "connected": self.connected,
             "brain": self.context.public(),
             "policy": self.config.public(),
             "executors": self.registry.executor_names(),
+            "availability": self.registry.availability(),
             "reviewers": self.registry.reviewer_names(),
             "brains": self.ledger.list_brains() if self.connected else [],
         }
@@ -164,12 +178,10 @@ class Gateway:
             self.registry.executor_for(executor_ref)
             assert_reviewer_separated(executor_ref, task["reviewer"])
             token = uuid.uuid4().hex
-            self.ledger.try_claim(task_id, token, self.config.single_active_worker)
-            try:
-                return self._send(task, executor_ref, token, request_id)
-            except Exception:
-                self.ledger.release_claim(task_id, token)
-                raise
+            single = self.config.single_active_worker or not self.workspaces.isolated
+            self.ledger.try_claim(task_id, token, single, self.config.max_active_workers,
+                                  executor_ref=executor_ref, request_id=request_id)
+            return self._send(task, executor_ref, token, request_id)
 
         return self.idempotency.run("dispatch", request_id, payload, effect)
 
@@ -216,6 +228,7 @@ class Gateway:
             )
             draft = self._spawn_reviewer(reviewer, brief)
             review_id = f"{task_id}-r{uuid.uuid4().hex[:8]}"
+            cwd = Path(json.loads(attempt.get("runtime_json") or "{}").get("cwd", str(self.context.project_path)))
             self.ledger.insert_review(
                 {
                     "review_id": review_id,
@@ -224,9 +237,9 @@ class Gateway:
                     "reviewer_ref": reviewer,
                     "status": "pending",
                     "draft_text": draft,
+                    "source_snapshot": snapshot(cwd),
                 }
             )
-            self.ledger.set_task_status(task_id, "in_review")
             return {
                 "task_id": task_id,
                 "review_id": review_id,
@@ -257,12 +270,22 @@ class Gateway:
             if review is None or review["status"] != "pending":
                 raise ConductorError("review_state", "没有待提交的验收")
             normalized_findings = normalize_findings(findings)
+            if decision == "accept" and any(f["severity"] in {"major", "blocker"} for f in normalized_findings):
+                raise ConductorError("blocking_findings", "仍有阻断发现，不能 accept")
             if decision == "reject" and not normalized_findings:
                 raise ConductorError("invalid_args", "reject 至少要有一条 finding")
-            normalized_evidence = prepare_evidence(self._execute_allowlisted(evidence), decision=decision)
+            attempt = self.ledger.latest_attempt(task_id)
+            runtime = json.loads(attempt.get("runtime_json") or "{}")
+            cwd = Path(runtime.get("cwd", str(self.context.project_path)))
+            if decision == "accept" and review.get("source_snapshot") != snapshot(cwd):
+                raise ConductorError("source_changed", "审查后源码发生变化，请重新审查")
+            normalized_evidence = self._verify_evidence(self._execute_allowlisted(evidence, cwd), decision, attempt, cwd)
             if decision == "accept":
+                if review.get("source_snapshot") != snapshot(cwd):
+                    raise ConductorError("source_changed", "验证命令改变了源码，请重新审查")
+                runtime["result_commit"] = self.workspaces.record_result(runtime, attempt["attempt_id"])
+                self.ledger.update_attempt(attempt["attempt_id"], runtime_json=dumps(runtime))
                 self.ledger.finish_review(review["review_id"], "passed", normalized_findings, normalized_evidence)
-                self.ledger.set_task_status(task_id, "accepted", blocked_reason=None)
                 unlocked = self.ledger.promote_ready()
                 return {
                     "task_id": task_id,
@@ -271,7 +294,6 @@ class Gateway:
                     "ready": unlocked,
                 }
             self.ledger.finish_review(review["review_id"], "failed", normalized_findings, normalized_evidence)
-            self.ledger.set_task_status(task_id, "rework")
             return {"task_id": task_id, "status": "rework", "review_status": "failed"}
 
         return self.idempotency.run(
@@ -288,10 +310,22 @@ class Gateway:
         def effect():
             task = self._require_task(task_id)
             self._need_task_write(task)
-            if task["status"] != "rework":
-                raise ConductorError("review_state", "只有验收失败的任务可以整改")
+            if task["status"] not in {"rework", "failed", "blocked"}:
+                raise ConductorError("review_state", "只有失败或执行已结束但交付无效的任务可以整改")
             if task["rework_count"] >= task["rework_limit"]:
                 raise ConductorError("rework_limit", "已达到整改次数上限")
+            old = self.ledger.latest_attempt(task_id)
+            if old is None:
+                raise ConductorError("review_state", "任务没有执行尝试，不能整改")
+            runtime = json.loads(old.get("runtime_json") or "{}")
+            if task["status"] == "blocked":
+                adapter = self.registry.executor_for(old["executor_ref"])
+                if not runtime.get("agent_name") or adapter.poll(self._handle(old, runtime)) not in {"idle", "done", "failed", "cancelled"}:
+                    raise ConductorError("review_state", "原执行仍在运行、审批或结果未知，不能整改重派")
+                runtime["failure_reason"] = task["blocked_reason"] or "invalid_delivery"
+            runtime["result_commit"] = self.workspaces.record_result(runtime, old["attempt_id"])
+            self.ledger.update_attempt(old["attempt_id"], runtime_json=dumps(runtime),
+                **({"status": "failed"} if task["status"] == "blocked" else {}))
             seq = self.ledger.next_seq(task_id)
             attempt_id = f"{task_id}-a{seq}"
             self.ledger.insert_attempt(
@@ -323,17 +357,53 @@ class Gateway:
     def cancel(self, request_id: str, task_id: str) -> dict:
         self._need_write()
         check_id(task_id, "task_id")
-
         def effect():
             task = self._require_task(task_id)
             self._need_task_write(task)
             if task["status"] == "accepted":
-                raise ConductorError("illegal_transition", "已验收的任务不能取消")
-            self.ledger.release_claim(task_id, task["dispatch_claim"] or "")
-            updated = self.ledger.set_task_status(task_id, "cancelled")
-            return {"task_id": task_id, "status": updated["status"]}
-
+                raise ConductorError("illegal_transition", "已验收任务不能取消")
+            if task["status"] in {"dispatched", "running", "blocked", "cancelling"}:
+                if task["status"] != "cancelling":
+                    self.ledger.set_task_status(task_id, "cancelling")
+                attempt = self.ledger.latest_attempt(task_id)
+                runtime = json.loads((attempt or {}).get("runtime_json") or "{}")
+                task = self._sync(self._require_task(task_id))
+            else:
+                task = self.ledger.set_task_status(task_id, "cancelled")
+            return {"task_id": task_id, "status": task["status"]}
         return self.idempotency.run("cancel", request_id, {"task_id": task_id}, effect)
+
+    def wait(self, task_ids: list[str], timeout_seconds: int = 30) -> dict:
+        self._need_connect()
+        if not isinstance(task_ids, list) or not task_ids or not 0 <= timeout_seconds <= 50:
+            raise ConductorError("invalid_args", "task_ids 非空，等待时间为 0-50 秒")
+        for task_id in task_ids:
+            check_id(task_id, "task_id")
+        deadline = time.monotonic() + timeout_seconds
+        while True:
+            tasks = [self._public_task(self._sync(self._require_task(tid))) for tid in task_ids]
+            settled = all(t["status"] not in {"dispatched", "running", "cancelling"} for t in tasks)
+            approvals = [a for a in self.approvals.list(parent_brain_id=self.context.brain_id)
+                         if a["task_id"] in task_ids and a["status"] == "pending"]
+            if settled or approvals or time.monotonic() >= deadline:
+                return {"tasks": tasks, "timed_out": not settled and not approvals, "resubmit": False,
+                        "attention_required": bool(approvals), "approvals": approvals}
+            time.sleep(min(.25, max(0, deadline-time.monotonic())))
+
+    def reconcile(self, task_id: str) -> dict:
+        self._need_write()
+        task = self._require_task(task_id)
+        self._need_task_write(task)
+        attempt = self.ledger.latest_attempt(task_id)
+        runtime = json.loads((attempt or {}).get("runtime_json") or "{}")
+        if runtime.get("dispatch_state") == "sending":
+            runtime["dispatch_state"] = "unknown"
+            self.ledger.update_attempt(attempt["attempt_id"], runtime_json=dumps(runtime))
+        if task["status"] == "dispatched" and not runtime.get("agent_name"):
+            self.ledger.set_task_status(task_id, "failed", dispatch_claim=None, blocked_reason="not_delivered")
+            if attempt:
+                self.ledger.update_attempt(attempt["attempt_id"], status="failed")
+        return self.status(task_id)
 
     def handoff(self, request_id: str, to_host: str, to_owner: str, to_session_id: str, task_id: str | None = None) -> dict:
         self._need_write()
@@ -375,68 +445,70 @@ class Gateway:
         return {"markdown": self._render_audit()}
 
     def _send(self, task: dict, executor_ref: str, token: str, request_id: str) -> dict:
-        latest = self.ledger.latest_attempt(task["task_id"])
-        if latest and latest["status"] == "queued":
-            attempt_id = latest["attempt_id"]
-            seq = latest["seq"]
-        else:
-            seq = self.ledger.next_seq(task["task_id"])
-            attempt_id = f"{task['task_id']}-a{seq}"
-        prompt, handle, dispatch_ref = self._prompt_worker(
-            task,
-            attempt_id,
-            executor_ref,
-            role="exec",
-        )
-        self.ledger.commit_running(
-            task["task_id"],
-            token,
-            {
-                "attempt_id": attempt_id,
-                "seq": seq,
-                "request_id": request_id,
-                "executor_ref": executor_ref,
-                "prompt_snapshot": prompt,
-                "agent_name": handle.name,
-                "pane_id": handle.pane_id,
-                "dispatch_ref": dispatch_ref,
-            },
-        )
-        return {
-            "task_id": task["task_id"],
-            "attempt_id": attempt_id,
-            "status": "running",
-            "executor": executor_ref,
-            "dispatch_ref": dispatch_ref,
-        }
+        attempt = self.ledger.latest_attempt(task["task_id"])
+        attempt_id = attempt["attempt_id"]
+        runtime = {"dispatch_state": "prepared"}
+        sending = False
+        try:
+            deps = []
+            for edge in self.ledger.list_edges():
+                if edge["to_task"] == task["task_id"] and edge["edge_type"] == "blocks":
+                    upstream = self.ledger.latest_attempt(edge["from_task"])
+                    deps.append(json.loads(upstream.get("runtime_json") or "{}"))
+            previous = None
+            if attempt["seq"] > 1:
+                rows = self.ledger.list_attempts(task["task_id"])
+                previous = json.loads(rows[-2].get("runtime_json") or "{}")
+            runtime.update(self.workspaces.prepare(attempt_id, deps, previous,
+                native_windows_acl=executor_ref == "dsh:desktop"))
+            directory = Path(runtime["cwd"]) / ".conductor" / "artifacts" / attempt_id
+            directory.mkdir(parents=True, exist_ok=True)
+            runtime["delivery_path"] = str(directory / "delivery.json")
+            envelope = build_envelope(task_id=task["task_id"], attempt_id=attempt_id,
+                requirement_ids=self.ledger.linked_requirements(task["task_id"]),
+                goal=task["description"] or task["title"], scope=task["scope"],
+                out_of_scope=task["out_of_scope"], acceptance_criteria=task["acceptance_criteria"],
+                executor=executor_ref, delivery_path=runtime["delivery_path"])
+            prompt = render_prompt(envelope)
+            review = self.ledger.latest_review(task["task_id"])
+            if review and review["status"] == "failed":
+                prompt += "\n## rework_findings\n" + dumps(review["findings"]) + "\n针对上述发现整改，逐条报告复验结果。\n"
+            elif previous and previous.get("failure_reason"):
+                prompt += "\n## rework_findings\n上次原生执行已结束，但交付无效：" + previous["failure_reason"] + "。修正本次交付，使用新的 task/attempt 标识和 delivery_path。\n"
+            adapter = self.registry.executor_for(executor_ref)
+            if ref_prefix(executor_ref) == "intercom":
+                raise ConductorError("executor_unavailable", "Intercom 尚未提供可恢复的运行与取消契约")
+            handle = adapter.open_for(project_id=self.context.project_id, cwd=runtime["cwd"],
+                                      ref=executor_ref, role="exec", run_id=attempt_id)
+            runtime.update(agent_name=handle.name, pane_id=handle.pane_id, dispatch_state="sending")
+            self.ledger.update_attempt(attempt_id, runtime_json=dumps(runtime), prompt_snapshot=prompt,
+                agent_name=handle.name, pane_id=handle.pane_id, executor_ref=executor_ref)
+            sending = True
+            dispatch_ref = adapter.dispatch_attempt(handle, prompt)
+            runtime["dispatch_state"] = "delivered"
+            self.ledger.update_attempt(attempt_id, runtime_json=dumps(runtime))
+            if self._require_task(task["task_id"])["status"] == "cancelling":
+                self._sync(self._require_task(task["task_id"]))
+                return {"task_id": task["task_id"], "attempt_id": attempt_id, "status": self._require_task(task["task_id"])["status"]}
+            self.ledger.commit_running(task["task_id"], token, {**attempt, "executor_ref": executor_ref,
+                "prompt_snapshot": prompt, "agent_name": handle.name, "pane_id": handle.pane_id,
+                "dispatch_ref": dispatch_ref, "request_id": request_id})
+            return {"task_id": task["task_id"], "attempt_id": attempt_id, "status": "running",
+                    "executor": executor_ref, "dispatch_ref": dispatch_ref, "workspace": runtime["cwd"]}
+        except Exception as exc:
+            runtime["dispatch_state"] = "unknown" if sending else "not_delivered"
+            self.ledger.update_attempt(attempt_id, runtime_json=dumps(runtime), status="unknown" if sending else "failed")
+            self.ledger.set_task_status(task["task_id"], "blocked" if sending else "failed",
+                blocked_reason="dispatch_unknown" if sending else str(exc))
+            if sending:
+                raise ConductorError("dispatch_unknown", f"派发结果未知，保留原 attempt，禁止重复提交: {attempt_id}") from exc
+            raise
 
-    def _prompt_worker(self, task: dict, attempt_id: str, executor_ref: str, role: str):
-        requirement_ids = self.ledger.linked_requirements(task["task_id"]) or ["unlinked"]
-        envelope = build_envelope(
-            task_id=task["task_id"],
-            attempt_id=attempt_id,
-            requirement_ids=requirement_ids,
-            goal=task["description"] or task["title"],
-            scope=task["scope"],
-            out_of_scope=task["out_of_scope"],
-            acceptance_criteria=task["acceptance_criteria"],
-            executor=executor_ref,
-        )
-        prompt = render_prompt(envelope)
-        adapter = self.registry.executor_for(executor_ref)
-        if ref_prefix(executor_ref) == "intercom":
-            peer = ref_target(executor_ref)
-            dispatch_ref = adapter.send(peer, prompt)
-            handle = WorkerHandle(peer, "intercom", "", str(self.context.project_path), "intercom")
-            return prompt, handle, dispatch_ref
-        handle = adapter.open_for(
-            project_id=self.context.project_id,
-            cwd=str(self.context.project_path),
-            ref=executor_ref,
-            role=role,
-        )
-        dispatch_ref = adapter.dispatch_attempt(handle, prompt)
-        return prompt, handle, dispatch_ref
+    @staticmethod
+    def _handle(attempt: dict, runtime: dict) -> WorkerHandle:
+        return WorkerHandle(name=runtime.get("agent_name", attempt.get("agent_name") or ""),
+            kind="", pane_id=runtime.get("pane_id", ""), cwd=runtime.get("cwd", ""),
+            harness=ref_prefix(attempt["executor_ref"]))
 
     def _spawn_reviewer(self, reviewer_ref: str, brief: str) -> str:
         prefix = ref_prefix(reviewer_ref)
@@ -469,64 +541,66 @@ class Gateway:
 
     def _sync_all(self) -> None:
         for task in self.ledger.list_tasks():
-            if task["status"] in {"dispatched", "running", "blocked"}:
+            if task["status"] in {"dispatched", "running", "blocked", "cancelling"}:
                 self._sync(task)
 
     def _sync(self, task: dict) -> dict:
-        if task["status"] not in {"dispatched", "running", "blocked"}:
+        if task["status"] not in {"dispatched", "running", "blocked", "cancelling"}:
             return task
         attempt = self.ledger.latest_attempt(task["task_id"])
         if attempt is None:
             return task
+        runtime = json.loads(attempt.get("runtime_json") or "{}")
+        if not runtime.get("agent_name"):
+            return task
         adapter = self.registry.executor_for(attempt["executor_ref"])
+        if runtime.get("dispatch_state") == "sending":
+            return task
         try:
-            if ref_prefix(attempt["executor_ref"]) == "intercom":
-                peer = ref_target(attempt["executor_ref"])
-                text = adapter.collect_text(peer)
-                runtime = adapter.poll(peer)
-            else:
-                handle = WorkerHandle(
-                    name=attempt["agent_name"] or "",
-                    kind=getattr(adapter, "kind", ""),
-                    pane_id=attempt["pane_id"] or "",
-                    cwd=str(self.context.project_path),
-                    harness=getattr(adapter, "harness", ""),
-                )
-                text = adapter.collect_text(handle)
-                runtime = adapter.poll(handle)
+            if task["status"] == "cancelling" and not runtime.get("cancel_sent"):
+                adapter.cancel(self._handle(attempt, runtime))
+                runtime["cancel_sent"] = True
+                self.ledger.update_attempt(attempt["attempt_id"], runtime_json=dumps(runtime))
+            state = adapter.poll(self._handle(attempt, runtime))
+            if hasattr(adapter, "details"):
+                details = adapter.details(self._handle(attempt, runtime))
+                if any(runtime.get(key) != value for key, value in details.items()):
+                    runtime.update(details)
+                    self.ledger.update_attempt(attempt["attempt_id"], runtime_json=dumps(runtime))
+            self.ledger.set_mirror(task["task_id"], state, None)
+            if task["status"] == "cancelling":
+                if state in {"idle", "done", "cancelled"}:
+                    self.ledger.set_task_status(task["task_id"], "cancelled", dispatch_claim=None)
+                    self.ledger.update_attempt(attempt["attempt_id"], status="cancelled")
+                return self._require_task(task["task_id"])
+            if state in {"failed", "cancelled"}:
+                self.ledger.set_task_status(task["task_id"], "failed", blocked_reason="executor_"+state, dispatch_claim=None)
+                self.ledger.update_attempt(attempt["attempt_id"], status=state)
+            elif state == "blocked":
+                self._move_blocked(task, "executor_blocked")
+            elif state in {"idle", "done"}:
+                path = Path(runtime.get("delivery_path", ""))
+                if not path.is_file():
+                    self._move_blocked(task, "delivery_missing")
+                else:
+                    if path.stat().st_size > 2 * 1024 * 1024:
+                        raise ConductorError("delivery_unparseable", "交付超过 2 MiB")
+                    try:
+                        delivery = validate_delivery(json.loads(path.read_text(encoding="utf-8")))
+                    except (ValueError, ConductorError) as exc:
+                        raise ConductorError("delivery_unparseable", str(exc)) from exc
+                    if delivery["task_id"] != task["task_id"] or delivery["attempt_id"] != attempt["attempt_id"]:
+                        raise ConductorError("stale_delivery", "交付不属于当前 task/attempt")
+                    self.ledger.save_delivery(attempt["attempt_id"], delivery)
+            elif state in {"working", "running"} and task["status"] == "blocked" and task["blocked_reason"] != "dispatch_unknown":
+                self.ledger.set_task_status(task["task_id"], "running", blocked_reason=None)
         except ConductorError as exc:
+            if exc.code in {"delivery_unparseable", "stale_delivery"}:
+                self._move_blocked(task, exc.code)
             self.ledger.set_mirror(task["task_id"], "unknown", exc.code)
-            return self._require_task(task["task_id"])
-        self.ledger.set_mirror(task["task_id"], runtime, None)
-        try:
-            delivery = parse_delivery(text) if text else None
-        except ConductorError:
-            self._move_blocked(task, "delivery_unparseable")
-            self._notify(task["task_id"], "delivery_unparseable")
-            return self._require_task(task["task_id"])
-        if delivery is not None:
-            self._complete(task, attempt, delivery)
-            return self._require_task(task["task_id"])
-        if runtime == "blocked":
-            self._move_blocked(task, "herdr_blocked")
-            self._notify(task["task_id"], "herdr_blocked")
-        elif runtime in {"working", "running"} and task["status"] == "blocked":
-            self.ledger.set_task_status(task["task_id"], "running", blocked_reason=None)
-        elif runtime in {"working", "running"} and task["status"] == "dispatched":
-            self.ledger.set_task_status(task["task_id"], "running")
+        except OSError as exc:
+            self.ledger.set_mirror(task["task_id"], "unknown", str(exc))
         return self._require_task(task["task_id"])
-
-    def _complete(self, task: dict, attempt: dict, delivery: dict) -> None:
-        current = self._require_task(task["task_id"])["status"]
-        if current == "blocked":
-            self.ledger.set_task_status(task["task_id"], "running", blocked_reason=None)
-            current = "running"
-        if current == "dispatched":
-            self.ledger.set_task_status(task["task_id"], "running")
-            current = "running"
-        if current == "running":
-            self.ledger.save_delivery(attempt["attempt_id"], delivery)
-            self.ledger.set_task_status(task["task_id"], "completed", blocked_reason=None)
 
     def _move_blocked(self, task: dict, reason: str) -> None:
         current = task["status"]
@@ -544,7 +618,7 @@ class Gateway:
         except Exception:
             return
 
-    def _execute_allowlisted(self, evidence):
+    def _execute_allowlisted(self, evidence, cwd: Path):
         if evidence is None:
             return []
         if not isinstance(evidence, list):
@@ -558,7 +632,7 @@ class Gateway:
             command = copied.get("command")
             if not isinstance(command, str) or command not in self.config.review_commands:
                 raise ConductorError("allowlist_rejected", "要代跑的命令必须完整出现在 review_commands")
-            code, text = self.command_runner(command, str(self.context.project_path))
+            code, text = self.command_runner(command, str(cwd))
             digest = uuid.uuid4().hex[:8]
             path = self.ledger.root / "artifacts" / f"review-{digest}.log"
             path.write_text(text, encoding="utf-8")
@@ -567,6 +641,26 @@ class Gateway:
             copied.pop("execute", None)
             prepared.append(copied)
         return prepared
+
+    def _verify_evidence(self, evidence, decision: str, attempt: dict, cwd: Path) -> list:
+        checked = prepare_evidence(evidence, decision=decision)
+        verified = []
+        for item in checked:
+            copied = dict(item)
+            if item["kind"] != "note":
+                if not item.get("path"):
+                    raise ConductorError("evidence_invalid", "命令或文件证据必须引用实际日志/差异文件")
+                path = Path(item["path"])
+                if not path.is_absolute():
+                    path = self.context.project_path / path
+                path = path.resolve()
+                roots = [self.context.project_path.resolve(), cwd.resolve()]
+                if not any(path.is_relative_to(root) for root in roots) or not path.is_file() or not path.stat().st_size:
+                    raise ConductorError("evidence_invalid", "证据文件不存在、为空或超出项目工作区")
+                copied.update(path=str(path), sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+                              attempt_id=attempt["attempt_id"], cwd=str(cwd))
+            verified.append(copied)
+        return verified
 
     def _normalize_plan(self, requirements, tasks, edges) -> dict:
         if not isinstance(requirements, list) or not isinstance(tasks, list) or not isinstance(edges, list):
@@ -706,6 +800,7 @@ class Gateway:
             "blocked_reason": task["blocked_reason"],
             "requirement_ids": self.ledger.linked_requirements(task["task_id"]),
             "herdr_status": mirror.get("herdr_status"),
+            "runtime": json.loads(attempt.get("runtime_json") or "{}") if attempt else {},
             "attempt": public_attempt,
         }
 
@@ -820,5 +915,5 @@ def build_gateway(
             pane_id=config.herdr_pane,
             cwd=str(context.project_path),
         )
-    registry = AdapterRegistry(backend, config, intercom=intercom, acp_runner=acp_runner)
+    registry = AdapterRegistry(backend, config, intercom=intercom, acp_runner=acp_runner, project=context.project_path)
     return Gateway(context, ledger, registry, config, command_runner=command_runner)

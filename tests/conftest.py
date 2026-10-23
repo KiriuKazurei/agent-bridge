@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+import re
 from pathlib import Path
 
 import pytest
@@ -19,6 +20,7 @@ EVIDENCE = [{"kind": "log", "path": "artifacts/pytest.txt", "note": "passed"}]
 
 def ok_delivery(summary: str = "done") -> dict:
     return {
+        "task_id": "t1", "attempt_id": "t1-a1",
         "summary": summary,
         "files": ["src/app.py"],
         "diff_stat": "1 file changed",
@@ -69,6 +71,68 @@ def chain_plan() -> dict:
     }
 
 
+def pending_native_approval(gateway):
+    """A native approval request bound to a real persisted attempt; no external Agent."""
+    import time
+    gateway.plan_apply("approval-plan", "v1", **chain_plan())
+    gateway.dispatch("approval-run", "t1")
+    attempt = gateway.ledger.latest_attempt("t1")
+    runtime = json.loads(attempt["runtime_json"])
+    runtime["native_session_id"] = "session-native-test"
+    gateway.ledger.update_attempt(attempt["attempt_id"], executor_ref="dsh:desktop", runtime_json=json.dumps(runtime))
+    root = gateway.registry.executor_for("dsh:desktop").root
+    root.mkdir(exist_ok=True)
+    (root / "presence.json").write_text(json.dumps({"updated_at": time.time(), "sessions": []}), encoding="utf-8")
+    (root / (attempt["attempt_id"] + ".state.json")).write_text(json.dumps({"attempt_id": attempt["attempt_id"],
+        "status": "blocked", "native_session_id": "session-native-test", "pending_approval_ids": ["native-request-test"]}), encoding="utf-8")
+    return {"version": 1, "approval_id": "approval-test", "task_id": "t1", "attempt_id": attempt["attempt_id"],
+            "native_session_id": "session-native-test", "native_approval_id": "native-request-test",
+            "tool_name": "shell", "call_id": "call-test", "reason": "测试单次只读命令提权",
+            "action": {"command": "Get-Date", "cwd": runtime["cwd"], "sandbox_permissions": "require_escalated"},
+            "expires_at": time.time() + 300}
+
+
+def make_workbench_fixture(folder):
+    """Deterministic GUI fixture: multiple phases and an approval, never a real dispatch."""
+    import time
+    project = make_project(Path(folder))
+    gateway = make_gateway(project)
+    titles = {"demo-prepare": "演示 · 准备共享接口", "demo-a": "演示 · 并行 A 编写接口", "demo-b": "演示 · 并行 B 等待单次审批",
+              "demo-aggregate": "演示 · 等待 A/B 验收后汇总", "demo-review": "演示 · 超长任务标题 中文 English/" + "LongTaskIdentifier" * 8,
+              "demo-ready": "演示 · 就绪任务", "demo-cancelled": "演示 · 已取消的历史任务"}
+    statuses = {"demo-prepare": "accepted", "demo-a": "running", "demo-b": "blocked", "demo-aggregate": "pending",
+                "demo-review": "completed", "demo-ready": "ready", "demo-cancelled": "cancelled"}
+    gateway.plan_apply("workbench-fixture", "v1", requirements=[requirement("demo", "界面夹具，不执行工具或模型")],
+        tasks=[task(k, v, ["demo"], executor="dsh:desktop") for k, v in titles.items()],
+        edges=[{"from_task": a, "to_task": b, "edge_type": "blocks"} for a, b in [
+            ("demo-prepare", "demo-a"), ("demo-prepare", "demo-b"), ("demo-a", "demo-aggregate"), ("demo-b", "demo-aggregate")]])
+    root = gateway.registry.executor_for("dsh:desktop").root
+    root.mkdir(exist_ok=True)
+    (root / "presence.json").write_text(json.dumps({"updated_at": time.time(), "sessions": []}), encoding="utf-8")
+    with gateway.ledger._lock, gateway.ledger._conn:
+        for key, status in statuses.items():
+            gateway.ledger._conn.execute("UPDATE tasks SET status=? WHERE task_id=?", (status, key))
+    for key, status in statuses.items():
+        if status in {"pending", "ready"}:
+            continue
+        attempt = key + "-a1"
+        gateway.ledger.insert_attempt({"attempt_id": attempt, "task_id": key, "seq": 1, "executor_ref": "dsh:desktop", "status": status})
+        native = None if key == "demo-review" else "session-fixture-" + key
+        runtime = {"cwd": str(project.resolve()), "agent_name": attempt, "dispatch_state": "delivered"}
+        if native:
+            runtime["native_session_id"] = native
+        gateway.ledger.update_attempt(attempt, runtime_json=json.dumps(runtime))
+        if native:
+            (root / (attempt + ".running.json")).write_text(json.dumps({"attempt_id": attempt, "parent_session_id": "session-fixture-parent"}), encoding="utf-8")
+        (root / (attempt + ".state.json")).write_text(json.dumps({"attempt_id": attempt,
+            "native_session_id": native, "status": "working" if status == "running" else status,
+            "pending_approval_ids": ["native-fixture-approval"] if key == "demo-b" else []}), encoding="utf-8")
+    gateway.approvals.submit({"version": 1, "approval_id": "fixture-approval", "task_id": "demo-b", "attempt_id": "demo-b-a1",
+        "native_session_id": "session-fixture-demo-b", "native_approval_id": "native-fixture-approval", "tool_name": "shell", "call_id": "fixture-call",
+        "reason": "界面验证夹具，不执行任何工具或提权。", "action": {"command": "Get-Date", "cwd": str(project.resolve())}, "expires_at": time.time() + 600})
+    return gateway
+
+
 def make_project(tmp_path: Path) -> Path:
     project = tmp_path / "proj"
     project.mkdir(parents=True)
@@ -76,9 +140,22 @@ def make_project(tmp_path: Path) -> Path:
     return project
 
 
+def write_delivery(prompt: str, delivery: dict) -> str:
+    data = dict(delivery)
+    data["task_id"] = re.search(r"^task_id: (.+)$", prompt, re.M)[1]
+    data["attempt_id"] = re.search(r"^attempt_id: (.+)$", prompt, re.M)[1]
+    path = Path(re.search(r"^delivery_path: (.+)$", prompt, re.M)[1])
+    path.write_text(json.dumps(data), encoding="utf-8")
+    return delivery_block(data)
+
+
+def deliver_ok(_name, prompt):
+    return write_delivery(prompt, ok_delivery())
+
+
 def make_backend() -> MemoryHerdrBackend:
     backend = MemoryHerdrBackend()
-    backend.producer = lambda _name, _text: delivery_block(ok_delivery())
+    backend.producer = deliver_ok
     return backend
 
 
@@ -92,6 +169,13 @@ def make_gateway(project: Path, backend=None, *, intercom=None, acp_runner=None,
         access="write",
     )
     defaults.update(context)
+    config = project / ".conductor" / "config.toml"
+    if not config.exists():
+        config.parent.mkdir(exist_ok=True)
+        config.write_text('default_executor = "dsh:profile=headless"\nsingle_active_worker = true\n', encoding="utf-8")
+    evidence = project / "artifacts" / "pytest.txt"
+    evidence.parent.mkdir(exist_ok=True)
+    evidence.write_text("independent test output: passed", encoding="utf-8")
     ctx = BrainContext.create(project, **defaults)
     gateway = build_gateway(
         ctx,
