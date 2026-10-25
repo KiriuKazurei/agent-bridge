@@ -1,5 +1,31 @@
 # 把 Codex 接上 Conductor
 
+## 全局安装（推荐）
+
+在桥接仓库使用已安装 Conductor 的 Python 环境执行：
+
+```powershell
+.\.venv\Scripts\python.exe scripts/install-codex-mcp.py --apply --replace-project-override
+```
+
+安装器只替换用户级 `~/.codex/config.toml` 的 `mcp_servers.conductor`，并移除本仓库覆盖同名服务器的固定绑定；原配置备份到 `~/.codex/backups/conductor-*`，其他服务器和设置保留。全局入口不固定项目，启动目录只用于加载桥接代码。无需给每个项目复制 MCP 注册，也不需要单独安装 Python 依赖。桥接仓库和 `.venv` 需保留在安装时的位置。
+
+重载 Codex 的 MCP 连接或重启 Codex 后，每个主控聊天首次操作：
+
+1. `conductor_describe`：未绑定时返回 `mode=global`。
+2. `conductor_connect(project_path=当前项目绝对路径, session_id=当前真实Codex聊天ID)`。当前聊天 ID 可从 `CODEX_THREAD_ID` 获取；不使用示例静态 ID。每个 MCP 进程只接受一次项目/身份绑定，防止任务和审批串项目。
+3. 在 DSH Desktop 打开同一项目。启用 `conductor-dsh` 的 `autoDiscover: true` 后，插件自动发现已有原生会话且存在 `.conductor/config.toml` 的项目，各项目使用独立 mailbox/lock，跨项目共用插件并发上限。
+4. 首次选择执行路由时调用 `conductor_dsh_configure(session_id=DSH原生父会话ID, provider=明确选择的ID, model=明确选择的ID)`。已有配置保留；存在未结束/未验收的尝试时拒绝改路由。DSH 会话 ID 和 Codex 聊天 ID 是两种身份，不可混用。
+5. 用 `$conductor-parent` 按已授权计划派发和独立验收。没有原生会话、插件未连接或缺少模型选择时明确报告，不自动换用 CLI、模型或其他项目。
+
+以下固定项目注册仍兼容，用于明确需要限制为单项目的部署；一般无需再添加。
+
+运行期间修改项目策略请使用 conductor_configure / conductor_config_reload，并核对 describe.configuration 的磁盘与生效 revision。磁盘已改而未刷新时 dispatch 会拒绝使用旧策略。conductor_dsh_configure 已允许已排空的失败任务更换未来路由，reasoning_effort=null 表示不声明；不会替旧任务增加重试次数。基础设施重试使用 conductor_retry，代码质量整改才使用 rework；已有任务预算需要明确授权和审计，详见 [通信标准](AGENT_PROTOCOL.md)。
+
+用户确认旧任务已作废时，由持有任务所有权的原主控调用 conductor_dependencies_update 显式替换/撤销未执行下游的硬依赖。plan_apply 省略旧边和取消旧任务都不会自动删除依赖。已取消且原生排空的任务用 conductor_resume，不把取消记成基础设施失败。父子 skill 合同修订 7 包含 Cursor 主控、标准参数、冲突处理和验收边界，详见通信标准。Cursor 主控的安装见 [CURSOR_SETUP.md](CURSOR_SETUP.md)。
+
+Conductor 的 stdio 入口现在保留一个 supervisor，业务工作进程可通过 conductor_restart 自重启并恢复原项目/主控绑定。桌面“连接与设置 → 重启 Conductor 服务”同时更新桌面后端，并通知当前项目的已接入 MCP 连接。底部「一键重启」还会把已注册 Codex `config.toml` 中 Conductor 的 `CONDUCTOR_MCP_RELOAD` 换成新代次，供宿主下次拉起 MCP 时使用。config_reload 仅刷新项目配置；重启不处理原生任务或审批，也不绕过活动任务的改配守卫。宿主缓存目录缺少新增工具时，使用 conductor_runtime_tools 查询最新 schema，再由 conductor_runtime_call 转发标准参数。首次升级前的旧连接没有这些能力，需要重连一次；此后业务代码更新不要求重启 Codex 应用。supervisor 自身代码升级和 DSH 插件升级仍有各自生命周期，不冒充业务工作进程重启。
+
 > **0.2.0 更新：** 以下原有机器记录保留作追溯。当前实现采用 DSH Desktop 原生适配、独立 worktree 与本地面板；CLI profile/固定 pane 是旧的原型路径，不能当作当前推荐默认。优化后的完整约定见 [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md)，DSH 配置见 [插件说明](../plugins/conductor-dsh/README.md)。
 
 更新代码后重载现有 Conductor MCP 进程，确认 `conductor_describe.version` 为 `0.2.0`。当前聊天已缓存的工具类型可能仍是旧版；新进程的 `tools/list` 应把 tasks/requirements/evidence 等数组元素声明为 object。

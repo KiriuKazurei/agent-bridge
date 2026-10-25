@@ -14,8 +14,10 @@ REPORT_FORMAT = (
     "完成所有操作后，将完整 UTF-8 JSON 写入 delivery_path；若工具支持，先写同目录临时文件再原子替换。"
     "仅在全部操作结束后写最终交付，不要把草稿放到最终路径。"
     "字段：task_id、attempt_id 必须使用本次标识；summary 为交付摘要；files 为改动路径数组；"
-    "diff_stat 为字符串；commands 为 command/exit_code/output_path 对象数组；"
+    "diff_stat 为字符串；commands 仅允许 command/exit_code/output_path，不允许 note 等额外键；"
+    "exit_code 已知时必须是实际整数，未知时省略，不能写 null 或伪造 0；说明统一写入 summary。"
     "checklist 为 item/ok 对象数组。不要只在终端打印交付；不要读取或复用旧交付。"
+    "禁止用 README 或任何白名单外文件作权限探针；权限阻碍时停止验证并如实报告。"
 )
 
 

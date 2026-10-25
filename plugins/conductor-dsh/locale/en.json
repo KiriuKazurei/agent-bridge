@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Conductor Bridge",
+    "description": "Binds this DSH profile to a local Conductor project: native execution and approvals, the model directory, and the lifecycle of the DSH-owned Conductor MCP connection."
+  }
+}

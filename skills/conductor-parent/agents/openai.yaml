@@ -1,0 +1,3 @@
+interface:
+  display_name: "Conductor 父 Agent"
+  short_description: "计划并派发跨 Harness 子任务，跟踪原尝试并独立验收交付"

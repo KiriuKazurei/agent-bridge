@@ -1,0 +1,37 @@
+{
+  "name": "conductor-dsh",
+  "version": "0.3.0",
+  "manifestVersion": 1,
+  "protocols": {
+    "control": { "protocol": "conductor-dsh-control", "versions": [1] },
+    "bridge_control": { "api_version": "bridge-control/1" },
+    "approval": { "version": 1 },
+    "mailbox": { "version": 1 },
+    "presence": { "version": 1 }
+  },
+  "compatibility": {
+    "dsh": ">=0.2.1-rc.2 <0.2.2",
+    "node": ">=22.19.0",
+    "verified_against": "0.2.1-rc.2"
+  },
+  "modules": {
+    "discovery": { "path": "src/discovery.js", "capabilities": ["sessions.v1"] },
+    "catalog": { "path": "src/catalog.js", "capabilities": ["models.v1"] },
+    "executor": { "path": "src/executor.js", "capabilities": ["execution.mailbox.v1"] },
+    "approval": { "path": "src/approval.js", "capabilities": ["approvals.v1"] },
+    "mcp": { "path": "src/mcp.js", "capabilities": ["mcp.lifecycle.v1"] },
+    "control": { "path": "src/control.js", "capabilities": ["control.v1"] },
+    "diagnostics": { "path": "src/diagnostics.js", "capabilities": ["diagnostics.v1"] }
+  },
+  "entrypoints": {
+    "host": "src/index.js",
+    "client": "client.js",
+    "approval_client": "approval-client.mjs"
+  },
+  "notes": [
+    "capabilities are advertised only after the corresponding module is armed and the Host service it needs is present",
+    "the Conductor control plane (/api/bridge/v1/*) is not part of the current Conductor server; its absence is reported as control_unavailable and the legacy mailbox + approval v1 channels remain authoritative",
+    "negotiated_protocol is not exposed by @deepseek-ai/dsh-mcp-client@0.2.1-rc.2; the field reports null with source host-sdk-not-exposed instead of a guessed version",
+    "file digests are reported at runtime by the diagnostic export (which hashes the loaded revision), not hard-coded here"
+  ]
+}

@@ -6,8 +6,13 @@
 class AgentTree : public QTreeWidget {
 protected:
     void drawBranches(QPainter *painter, const QRect &rect, const QModelIndex &index) const override;
+    void mouseDoubleClickEvent(QMouseEvent *event) override;
+    void keyPressEvent(QKeyEvent *event) override;
 public:
     explicit AgentTree(QWidget *parent = nullptr);
+    std::function<void(QString, bool)> foldChanged;
+    static bool canFold(const QModelIndex &index);
+    void setFolded(QTreeWidgetItem *item, bool folded);
 };
 
 class DependencyView : public QGraphicsView {
@@ -35,6 +40,11 @@ class Workbench : public QWidget {
     QMap<QString, QJsonObject> tasksById;
     QMap<QString, QTreeWidgetItem *> agentRows;
     QMap<QString, QPushButton *> cards;
+    QMap<QString, QPushButton *> groupCards;
+    QMap<QString, QJsonObject> agentsById;
+    QSet<QString> collapsedNodes;
+    bool directTasksVisible = true;
+    QComboBox *treeDepth = new QComboBox;
     AgentTree *agents = new AgentTree;
     QWidget *agentPane = nullptr;
     QPushButton *agentToggle = new QPushButton;
@@ -42,7 +52,7 @@ class Workbench : public QWidget {
     int agentWidth = 280;
     QLineEdit *search = new QLineEdit;
     QComboBox *statusFilter = new QComboBox;
-    QCheckBox *history = new QCheckBox("历史尝试");
+    QCheckBox *history = new QCheckBox("历史会话");
     ElidedLabel *scopeLabel = new ElidedLabel, *selectionTitle = new ElidedLabel;
     QLabel *empty = new QLabel;
     QProgressBar *progress = new QProgressBar;
@@ -70,6 +80,10 @@ class Workbench : public QWidget {
     void selectTask(const QString &id, bool reveal = false);
     void scopeChanged(QTreeWidgetItem *item);
     void resetScope();
+    void normalizeScope();
+    QString foldedGroup(const QJsonObject &task) const;
+    void setHierarchyDepth(int depth);
+    void applyHierarchyDepth(int depth);
 protected:
     bool eventFilter(QObject *watched, QEvent *event) override;
 public:
@@ -82,4 +96,5 @@ public:
     void toggleAgents();
     bool agentsCollapsed() const { return agentPane->isHidden(); }
     QJsonObject inspectInteractions();
+    QJsonObject inspectHierarchy(const QString &captureDirectory);
 };

@@ -1,5 +1,9 @@
 # 测试与验收
 
+## 2026-10-26 UI / 会话迁移迭代前快照
+
+本轮先保存当前工作区，包括 DSH 0.3.0 集成插件的进行中改动。提交前沿用完整 pytest 入口，`--basetemp .run-data/tests/0.2.0/pre-design-checkpoint`，实际结果 **176 passed、2 skipped、1 failed**。失败项为 `test_desktop_plugin_lifecycle_in_mock_native_host`：现有 Node 模拟宿主的模块解析未提供新增 `@deepseek-ai/dsh-scope` 依赖，导入 `plugins/conductor-dsh/src/mcp.js` 时出现 ERR_MODULE_NOT_FOUND。该快照不作为插件升级、真实 DSH 联调或全量通过版本；未为提交而安装依赖、修改运行插件或调用模型。
+
 统一入口为项目 `.venv\Scripts\python.exe -m pytest`，复用现有 fixture 和 suites；没有新增任务专用 runner。测试不自动下载依赖、不调用模型、不安装 DSH 插件。
 
 ```powershell
@@ -12,20 +16,25 @@ New-Item -ItemType Directory -Force .run-data/tests/0.2.0 | Out-Null
 | 能力 | 维护入口 | 实际边界 |
 |---|---|---|
 | DAG / 状态 / 需求 | test_dag、test_fsm_integration_mock | 模拟执行器，不代表模型质量 |
+| 作废任务的依赖替换/撤销 | test_dag、test_multi_brain、test_fsm_integration_mock、test_mcp_stdio、test_panel | 取消不自动满足依赖；显式硬边集合更新、并发冲突/派发竞争、无环、原生排空/审批、所有权、审计持久化和工作台投影；不改游戏业务图 |
 | 派发幂等、未知结果、占位竞争 | test_idempotency | 多线程与持久账本，不外发 |
 | 主控所有权、计划修订、交接 | test_multi_brain | 同用户应用层权限 |
 | 交付契约、Herdr argv/JSON、DSH mailbox | test_adapters、test_schemas | subprocess 假 CLI/临时队列；不等于 DSH 实机 |
-| MCP 握手、工具发现、对象数组 | test_mcp_stdio | 真实 stdio 子进程，模拟运行时 |
+| MCP 握手、工具发现、对象数组、全局安装与项目绑定 | test_mcp_stdio | 真实 stdio 子进程；双项目隔离、未绑定拒绝、禁止换绑、配置保留与安装幂等；不调用模型 |
+| Conductor 自重启、运行时目录与恢复 | test_mcp_stdio、test_panel、desktop-plugin.test.mjs；现有 GUI smoke --smoke-restart / --smoke-reload | 真工作进程更换与新代码加载、原绑定/只读/审批/尝试保留、项目隔离、崩溃遗留发现文件恢复、活实例拒绝、A/B/A幂等和双宿主解析/写入失败恢复。一键重启只改临时夹具里的 Conductor 代次并保留其他服务器的密钥；不改用户主目录或调用模型 |
 | worktree、依赖集成与 Windows ACL 准备 | test_workspaces | 真实临时 Git 仓库与目录 ACL；不改用户项目 ACL |
 | 本地面板 HTTP | test_panel | 真 loopback HTTP、临时账本；不等于可见 UI |
 | 审批持久化、父聊天路由、争用与失效 | test_approvals、test_panel | 原生审批用夹具；覆盖真实 SQLite 多连接与 HTTP 三种令牌 |
-| DSH 审批客户端 | 现有 desktop-plugin.test.mjs，由 test_adapters 调用 | 关联指纹、取消、回执和离线安装；不调用原生提权 |
+| DSH 审批客户端与多项目插件 | 现有 desktop-plugin.test.mjs，由 test_adapters 调用 | 关联指纹、取消、回执、离线安装/升级、多项目动态发现、父会话隔离与全局并发上限；不调用模型或原生提权 |
+| 上游拒绝分类与历史失败重评估 | test_adapters、desktop-plugin.test.mjs、test_fsm_integration_mock、test_mcp_stdio；共享 failure-cases.json | Python/JS 分类一致、旧 executor 保留、有审计恢复、证据/配置失效、原主控与预算守卫；夹具不代表供应商恢复 |
 | Rust / Qt 原生框架 | scripts/build-desktop.ps1；桌面 --smoke-output | 实际原生 Release、真实账本窗口与隔离审批夹具；不自动点击允许 |
 | Agent 树、任务阶段、依赖与自适应窗格 | test_panel；现有 GUI --smoke-output；conftest.make_workbench_fixture | 验证历史父会话来源、多阶段与缺失元数据；GUI 检查真实筛选/节点点击/布局边界 |
+| Cursor 主控与取消后恢复 | test_mcp_stdio、test_fsm_integration_mock、test_schemas | host=cursor 与 Codex 默认绑定隔离；cursor:default 在父聊天验收；cancelled/drained 的 resume 不消耗两类预算、不自动派发并冻结 DSH 路由。不改游戏账本，不调用模型 |
+| 父子 Agent skills 与通信模板 | test_schemas；scripts/sync-agent-skills.py --check；skill-creator quick_validate.py | 模板匹配实际 MCP/schema、便携副本无漂移、隔离账本交付/验收解锁；不调用真实模型 |
 
 `CONDUCTOR_HERDR_LIVE=1` 只启用真实 Herdr 连接/JSON 列表检查，不派发模型任务。真实 Harness 验收与测试夹具分开记录。
 
-源码版本为 0.2.0；当前实现基于 HEAD 377497b 加工作区未提交改动。测试输出位于 `.run-data/tests/0.2.0/`，打包输出位于 `.run-data/packages/`，运行期状态位于项目 `.conductor/`，三者用途不同。定位现场和安装恢复备份暂时保留，不清理业务账本和任务 worktree。
+源码版本为 0.2.0；当前实现基于 HEAD a8cbf15 加工作区未提交改动。测试输出位于 `.run-data/tests/0.2.0/`，打包输出位于 `.run-data/packages/`，运行期状态位于项目 `.conductor/`，三者用途不同。定位现场和安装恢复备份暂时保留，不清理业务账本和任务 worktree。
 
 ## 2026-10-23 实际结果
 
@@ -83,3 +92,115 @@ New-Item -ItemType Directory -Force .run-data/tests/0.2.0 | Out-Null
 - `chrome.json` 保存几何、命中和窗口状态结果；`chrome-restored.png` 为实际还原窗口；`close.json` 证明关闭按钮隐藏窗口。进程正常结束后专属发现文件清理；没有终止 DSH 任务、改变审批或业务账本。图片仍复用上节 workbench 与 workbench-fixture/narrow 目录。
 - 拖动与边缘缩放验证的是 Windows 原生命中路由，未自动拖动系统鼠标；跨显示器不同 DPI、Windows Snap 悬停面板和人工视觉接受度未计为通过。
 - 窗口按钮反馈复验：按用户要求全部移除焦点描边，三按钮统一灰色反馈。现有 smoke 从实际控件抓图，覆盖三个按钮的 Tab/鼠标/窗口激活焦点共 9 种情况，确认没有蓝色描边，并检查三者按下背景一致；`caption_focus_has_no_ring` 与 `caption_pressed_feedback_consistent` 均通过。主项目窗口生命周期和原工作台交互一并复验通过；未重复运行 Python suites 或无关夹具。
+
+## 主控、子 Agent 与任务的两级折叠
+
+- 使用原 test_panel 与 GUI smoke；不改变调度、审批或 API 投影，不新增独立 runner。旧的 `agent_tree_always_expanded` 固定展开门禁已替换为默认展开和灰色连线检查；折叠由每个主控/执行会话的稳定 ID 管理。
+- `tests/test_panel.py` 复验 **6 passed**，包括两个真实 BrainContext 的任务归属隔离。输出 `.run-data/tests/0.2.0/hierarchy-http`；首次受限沙盒的 HTTP 两例报 WinError 10013，另四例通过，原输出保留在 hierarchy。复验未调用模型；未因沙盒失败改变服务权限。
+- GUI 入口新增 hierarchy.json：双击收起父/子节点、左右键展开、父级恢复后子级仍保持收起、刷新与选中节点提升、汇总卡片展开、未派发任务、三档视图与多主控隔离。第二主控和新到达节点使用内存视图夹具，验证新节点遵循当前层级及同名主控的会话区分；不写入主项目账本，不作为真实双主控模型执行证据。
+- 实际画面复用 `.run-data/ui/0.2.0/workbench`、`workbench-fixture/narrow` 与 `workbench-empty/capture`；新增 child-tasks-collapsed.png、controller-collapsed.png、agents-only.png、controllers-only.png，分别展示真实账本和隔离夹具。主控显示子 Agent 与任务数，右侧同步收为汇总；任务选择与全局验收计数保留。
+- Release 编译与真实账本 1500×940、窄夹具 960×760、空项目 1024×760 的最终检查均通过；程序 SHA 和各场景结果写入既有 runtime-verification.json 的层级增量字段。未重复运行无关 Python 套件；未修改其他并行工作新增的 skills、协议或 schema 测试。
+
+- 会话分组与双击修正：桌面显示为主控 → 按绑定 session ID 分组的子 Agent → 任务，不再把每次 attempt/原生子会话额外算作 Agent。同会话多次执行合并且任务去重，缺失会话标识直接挂主控。移除所有节点 ＋/－ 控件；真实鼠标事件序列检查单击只筛选、双击只切换一次。上述三场景的 hierarchy/workbench/chrome/close 检查全部通过，真实账本为 1 主控 + 1 执行会话 + 7 任务；已查看展开和窄窗口概览截图。结果记录在 runtime-verification.json 的 latest_double_click_verification；本轮仅桌面展示投影改变，未重跑 Python 套件或调用模型。
+
+## 父子 Agent skills
+
+- 源码 `skills/conductor-parent` / `skills/conductor-worker`；合同维护源 `docs/AGENT_PROTOCOL.md`，schema 以 `conductor/schemas` 为准。`scripts/sync-agent-skills.py` 导出可独立分发的 references；没有给运行时增加未经支持的通信字段或新的调度接口。
+- 复用 `tests/test_schemas.py`：`.venv/Scripts/python.exe -m pytest tests/test_schemas.py -q -p no:cacheprovider --tb=short --basetemp .run-data/tests/0.2.0/skill-contract-final`，**16 passed**。验证示例 JSON、MCP 入参、合同导出、实际隔离状态机中交付不直接解锁下游、独立验收后才解锁。
+- 两个 skill 通过 skill-creator 的 `quick_validate.py`；校验依赖 PyYAML 仅位于忽略的 `.run-data/tools/skill-creator-deps`，没有新增应用运行依赖。独立演练产物隔离在 `.run-data/tests/0.2.0/skill-forward`；不派发真实 DSH 或调用模型。
+- 独立 Agent 按技能演练通过：真实文件/SQLite/Python 校验，上游 accepted 后才派发并验收下游；另一份未完成交付即使 runtime=completed，仍因 false checklist 被拒绝为 rework，下游保持 pending。执行端为 MemoryHerdrBackend；报告与逐步记录在上述隔离目录，不计为真实 DSH/模型验收。
+- 两个 skill 已安装到本机 `C:/Users/Kirig/.codex/skills/`，每个目录 5 个文件均与仓库源码 SHA-256 一致，安装副本再次通过 quick_validate；安装记录在 `.run-data/tests/0.2.0/skill-installation.json`。没有修改 DSH 原生技能目录或其他 Harness 配置。
+
+
+## 全局 Codex MCP（2026-10-23）
+
+- 源码为 HEAD a8cbf15 加本次及并行工作区改动。复用 test_mcp_stdio、test_multi_brain、test_adapters、test_schemas；最终全局入口/身份绑定、DSH 安装升级、多项目并发及合同检查 38 passed、1 skipped（Herdr 实机未启用），输出 global-mcp-verified；包含全局模式不能静默忽略只读限制。此前输出 global-mcp-final/global-mcp-upgrade 保留用于定位。没有新增独立 suite，也没有运行 GUI 或模型。
+- 直接从系统 sandbox Temp 运行 Node 入口曾因 Windows rename EPERM 失败；原 pytest 入口把 TEMP/TMP 定向到自己的项目测试目录后全部通过。没有改变产品权限或绕过原生审批来使夹具通过。
+- 实际用户级 Codex 配置已注册全局服务器，并备份旧配置；本仓库固定项目覆盖已移除。按安装后的 command/args/cwd 启动两个真实 MCP 子进程，实际完成 initialize/tools/list/connect/graph_get 和换绑拒绝，工具数 21；记录在 `.run-data/tests/0.2.0/global-installed/result.json`。配置验证不代表当前 Codex 聊天已经重载工具目录。
+- 现有 DSH Desktop 插件已备份升级并启用 autoDiscover；相同原生进程 PID 51852 的 owner 已变化、presence 心跳恢复且原父会话仍在线，证明插件热加载。双项目派发/错误父会话拒绝/全局并发上限由原生 Host 夹具覆盖，本次没有向游戏项目派发任务，也不计为真实跨项目模型验收。
+- 两个已安装 Codex skill 已同步合同修订 2，5 个文件分别与源码一致。全局配置与 skill 备份位于用户 Codex backups，插件升级备份位于现有 Desktop profile 的 .plugin-manager/conductor-backups；不清理业务账本或旧证据。
+
+
+## 模型繁忙与配置恢复（2026-10-23）
+
+- 基于 HEAD a8cbf15 加当前未提交工作；按用户异常交接文档核实 busy 守卫、配置缓存、脏基线、effort 临时补丁和重试计费边界。复用既有 test_mcp_stdio、test_fsm_integration_mock、test_workspaces、test_idempotency、test_adapters / desktop-plugin.test.mjs、test_multi_brain、test_schemas 与 test_panel，没有新建独立测试套件。
+- 统一完整入口：`.venv/Scripts/python.exe -m pytest -q -p no:cacheprovider --tb=short --basetemp .run-data/tests/0.2.0/recovery-verified`，**91 passed、1 skipped**。Herdr 实机未启用；DSH 故障注入使用原生 Host 夹具，不调用真实模型。此前 recovery-full 的 85 passed、2 failed、1 skipped 中两例为沙盒禁止 loopback 的 WinError 10013，保留失败现场；允许本地 HTTP 后完整复验通过，没有放宽原生 DSH 权限。
+- 行为覆盖：已排空 failed 可换路由且释放 claim；取消遇原生 failed 仍完成排空；未知/审批/未排空拒绝改配与重派；精确 provider/model 冷却、其他路由继续执行、退避到期后原路由恢复；原始 503/嵌套 403 错误保留；独立重试预算、旧任务零额度、明确追加授权和审计、相同 request_id 不重复创建 attempt；磁盘/生效 revision 一致、改配与派发竞争；dirty/untracked/deleted 源码拒绝 HEAD worktree；effort 缺省不声明、明确值透传并核对实际请求头、历史 prompt/选项不覆盖。
+- 按真实全局 Codex 配置启动隔离 stdio，发现 **25** 个工具，实际调用新 configure/config_reload，确认身份不变、磁盘与生效 revision 相同；记录在 recovery-installed/mcp.json。两个已安装 skill 已同步合同修订 3，文件校验与 quick_validate 均通过。
+- 已审查并备份运行插件的 effort 临时补丁；安装器通过精确旧 SHA 允许收口，默认仍拒绝不明漂移。源码、运行、发布 index.js SHA-256 均为 `609911c9fabfda05b5151a70e56bbfdcf681245e3b09299188d08ddd0762816b`。两个项目确认无排队/活跃桥接尝试后，只重载自有 activation 块，再逐字恢复；两份新 presence 的 plugin_revision 均匹配此 SHA，证明实际加载。证据在 recovery-installed/plugin-reload.json，恢复副本在既有 Desktop profile 的 conductor-backups/2026-10-23T13-49-39.543Z。
+- 真实游戏任务前后只读核对一致：首项 failed，仍只有 a1/a2，rework_count/rework_limit=1/1，项目配置和 dsh-options.json 哈希未变。没有创建 a3、增加现有预算、切换模型、恢复 high、办理或冒用 handoff，也没有调用游戏模型。旧任务的额外基础设施重试需要用户明确授权；本次桥接修复不构成该授权。
+- 未修改 Qt 界面或重新做 GUI 验收；现有界面可继续观察。已运行 Codex MCP 的代码和工具 schema 有缓存，需要重载连接或重启 Codex 后使用新接口。上游实际容量是否恢复未外发验证，不将夹具恢复写成真实供应商恢复。
+
+## 上游 403 与历史失败重评估（2026-10-24）
+
+- 基于 HEAD a8cbf15 加未提交工作。复用既有 Python / Node suites，新建共享小型分类样本 `tests/fixtures/failure-cases.json`，无新增 runner。完整入口 `.venv/Scripts/python.exe -m pytest -q -p no:cacheprovider --tb=short --basetemp .run-data/tests/0.2.0/request-rejection-full`：**116 passed、1 skipped**，64.44 秒；Herdr 实机未启用。HTTP 在允许 loopback 的进程中运行，不调用真实模型。分类样本初次收集缺少 Path 导入，修正后纳入本次全量通过；保留之前诊断输出。
+- 明确的 403 / invalid_request_error / request illegal / upstream_code=11140 单独分类为 upstream_request_rejected，必须显式重评估后才能使用已有基础设施额度。普通 403 不放行；503 busy 嵌套 403 保持 busy。Python 与原生插件使用同一份正反例，区分相似错误码与无关数字。
+- 回归覆盖旧 state 显式 executor、有审计追加且不覆盖旧文件/原分类、零工具调用/明确排空/无审批、原主控所有权、幂等、配置/证据/分类规则变化使评估失效、拒绝时不扣预算、使用剩余额度且不消耗质量整改次数。真实 stdio 子进程在隔离项目完整执行重评估及准备 retry，不派发到 DSH。
+- 按用户全局 Codex 配置启动新 stdio，发现 **26** 项工具并实际调用 `conductor_failure_reassess` 的隔离项目任务校验；有效与磁盘 revision 相同。两个已安装 skill 更新合同修订 4，10 个文件与源码一致且 quick_validate 通过。结果在 `request-rejection-installed/{mcp,skills}.json`；此项不证明已打开的聊天更新了工具缓存，原主控使用前须重载 MCP 连接。
+- 插件已备份升级。源码、运行及发布副本 SHA-256 均为 `56ac041a12f7c396106d8fcf0c54ddb01c1e516cbf68f93e06bbe1888288534a`。确认两个项目无排队/活跃尝试后，仅切换自有 activation 并逐字恢复，两份新 presence 的 plugin_revision 均匹配，见 `request-rejection-installed/plugin-reload.json`。备份位于当前 DSH profile 的 `.plugin-manager/conductor-backups/2026-10-23T16-10-03.617Z`。
+- 游戏项目升级前后只读对比一致：首项 failed，仍只有 a1/a2/a3，infra_retry_count/limit=1/2、rework_count/limit=1/1；配置、dsh-options、a3 state/error、历史 prompt/runtime 哈希未变。未在游戏账本写入评估、追加额度、创建 a4 或调用模型。证据见 `request-rejection-installed/live-preserved.json`。上游 403 的真实成因和恢复情况尚未验证；本轮没有改 Qt 或重做 GUI 验收。
+
+## 作废任务的旧依赖边（2026-10-24）
+
+- 用户明确选择“旧任务已作废，替换或撤销它的依赖边”。新增 conductor_dependencies_update；取消仍不等于 accepted，plan_apply 保持增量语义。复用已有 test_dag、test_multi_brain、test_fsm_integration_mock、test_mcp_stdio、test_panel 和共享构造器，无新 suite、runner 或原生模型调用。
+- 最终完整统一入口 `.venv/Scripts/python.exe -m pytest -q -p no:cacheprovider --tb=short --basetemp .run-data/tests/0.2.0/dependency-full-final`：**133 passed、1 skipped**，83.24 秒。Herdr 实机未启用；本地 HTTP 在正式允许 loopback 的进程中执行。此前 dependency-verified 为 130 passed、1 failed、1 skipped、2 deselected，失败来自新增排空测试写死模拟 worker 名；改用实际 worker 后，dependency-guards-final 66 passed、2 deselected，再完成上述全量通过。失败现场暂留，不用历史绿灯覆盖本轮结果。
+- 覆盖真实 SQLite 跨连接的 expected_blockers 并发冲突、修改与派发竞争、环/不存在/新增取消前置的整体回滚、只读与双方所有权/交接、活跃/取消排空/原生审批/未知/待消费请求拒绝、已有 attempt 或占位冻结。原生夹具确认旧取消任务即使有 76 次工具调用，排空后也能撤销依赖，不套用零调用的失败重试规则。
+- 替换后未验收仍阻塞、completed 仍阻塞、accepted 才解锁；其他硬边和软边保留，旧任务/尝试/额度不变。明确撤销全部前置才以空集合解锁；无新 attempt 或自动派发。真实 stdio 验证更新、幂等回放、进程重启后审计与图仍保持；工作台投影随当前图更新并保留取消任务展示。本次未构建或进行可见 Qt 窗口验收。
+- 按当前全局 Codex 配置启动真实隔离 stdio，**27** 项工具及新接口任务校验通过。父子技能已安装为合同修订 5，10 个文件与源码一致，两个 quick_validate 和导出漂移检查通过。备份在 `C:/Users/Kirig/.codex/backups/conductor-skills-20261024T003543Z`；证据在 `.run-data/tests/0.2.0/dependency-installed/{mcp,skills}.json`。Python 使用既有 editable 安装；已有聊天仍须重载 MCP 连接以刷新代码/工具目录，不需要重载活跃 DSH 插件。
+- 只读现场确认 game task02 同时依赖旧 cancelled task01 和新 running 的 session99 任务，target_attempt_count=0；旧 a4 drained=true、无审批、native_tool_calls=76。详情在 dependency-installed/live-diagnosis.json，准确调整请求见异常交接 §15。本聊天没有原游戏任务所有权，未冒用原父聊天、修改游戏图或预算；由原主控重载 MCP 后显式提交。真实新任务的进度/代码质量不属于本轮桥接验收。
+
+## Conductor 服务自重启（2026-10-24）
+
+- 基于 HEAD a8cbf15 加当前未提交改动；维护既有 test_mcp_stdio、test_panel、test_adapters 所调用的 Node suite 和原生 GUI smoke，无新测试 runner。新增 runtime.py 管理项目重启信号，mcp_supervisor.py 保留 stdio 并重建业务工作进程；Rust 专属后端在同一运行句柄内重启，Qt 设置页提供按钮、忙碌/失败反馈和重连。
+- 完整入口 `.venv/Scripts/python.exe -m pytest -q -p no:cacheprovider --tb=short --basetemp .run-data/tests/0.2.0/restart-full-final`：**141 passed、1 skipped**，85.67 秒；Herdr 实机未启用，HTTP 在允许 loopback 的进程执行。之后为 supervisor 增加异常隔离及非法调用不关闭连接的断言，原 stdio suite 最终复验 **14 passed**（restart-transport-final，19.94 秒）；可选审批客户端的端口/令牌轮换补验仍由原 test_desktop_plugin_lifecycle_in_mock_native_host 运行，最终 **1 passed**（restart-approval-rotation-final，9.17 秒），其中包含整套 Node 插件/安装升级回归。不调用真实模型。
+- 真实 stdio 覆盖工作 PID 更换、外部连接保留、原主控/项目/访问权限完全匹配、成功重启 request_id 幂等、磁盘新增业务工具代码生效及通用调用按新 schema 校验、只读不可写、禁止控制工具递归调用。旧原生审批 fingerprint/状态、尝试数量和证据文件保留；重启不自动派发、取消或追加次数。当前配置漂移仍先过 config_reload 守卫，有活动/审批时不能借重启改配；错误启动保留连接且可修复后重试，工作进程退出也不重放未知业务操作。项目信号只更新已绑定该项目的连接。Windows 实际业务工作进程使用原解释器/导入路径，避免只管理 venv 启动器而遗留子进程。
+- Rust/Qt Release 构建、部署通过；app 与 build EXE SHA-256 一致：`aa3d62a260927fa24cb9d92cacd487599da7d66c9cba87959dbd8624c15400d9`。真实项目和多状态/待审批夹具都用现有 smoke 加 --smoke-restart 实际点击按钮；新后端 PID 匹配服务 PID，任务状态/次数、选择保留，自动重连。原工作台、两级折叠、图标、依赖点击、窗口命中、最大化/还原/最小化和焦点反馈检查全部通过。实际查看 restart-settings.png；这不等于用户人工接受界面。
+- 端到端按当前全局 MCP 配置连接真实 Bridge 项目，再由桌面按钮触发：supervisor PID **35296** 不变，工作进程 **35336 → 18832**、桌面后端 **50600 → 28388**，身份和业务快照不变；GUI 正常退出 0。记录在 restart-installed/mcp-desktop.json；图像及汇总在 `.run-data/ui/0.2.0/restart-main/` 和 restart-fixture/。首次诊断在 Qt 尚未完成写出 JSON 时提前读取，导致诊断脚本失败；改为等待窗口正常退出后读取，上述端到端完整通过。旧日志和诊断恢复文件保留，不将第一次诊断算作通过。
+- 全局新连接发现 **30** 项工具，包含 conductor_restart、conductor_runtime_tools、conductor_runtime_call；现有全局配置无需修改。父子技能同步为合同修订 6，10 文件与源码一致、quick_validate 和导出检查通过，备份在 `C:/Users/Kirig/.codex/backups/conductor-skills-20261024T030013Z`。首次从没有 supervisor 的旧连接升级仍需重连一次，之后业务工作进程更新无须重启 Codex；supervisor 自身升级和 DSH 插件升级仍需各自处理。
+- 可选 approval-client 每次重新发现服务；等待同一 approval 时只恢复暂时断连和确实轮换的令牌，仍校验 fingerprint/期限/取消，不自动批准或重放原生工具。升级器现会备份同步该 helper。因真实 DSH 任务仍在执行，本次没有部署/热加载该可选 helper 或重载 DSH 插件；安装副本的原生执行逻辑保持原状。该 helper 供用户后续审批插件使用，不把源码夹具通过写成实际原生审批插件已接通。
+- 已重新打开普通工作台；正常窗口与后端的只读核验见 restart-installed/normal-launch.json。仅对确认为死 PID/离线端口的过期发现文件做了保留移动，活服务均保留。未操作游戏项目账本/模型/任务、未暂存提交、未重打旧 wheel/tgz；本机使用现有 editable Python 安装和本次部署的原生 EXE。
+
+## Cursor 主控与取消恢复（2026-10-24）
+
+- 受影响套件复用 test_mcp_stdio、test_fsm_integration_mock、test_schemas、test_adapters、test_multi_brain。命令：`.venv/Scripts/python.exe -m pytest tests/test_mcp_stdio.py tests/test_fsm_integration_mock.py tests/test_schemas.py tests/test_adapters.py tests/test_multi_brain.py -q -p no:cacheprovider --tb=short --basetemp .run-data/tests/0.2.0/cursor-parent`。结果 **118 passed、1 skipped**，67.78 秒。跳过项是既有 Herdr 实机检查，本次未设置 `CONDUCTOR_HERDR_LIVE`。没有调用模型，没有改游戏账本。
+- 全局工具目录现为 **32** 项，新增 `conductor_resume`。`host=cursor` 与省略 host 的 Codex 绑定互相拒绝切换。Cursor 新任务的默认验收者是 `cursor:default`，审查简报回到父聊天。已取消且原生排空的恢复不增加 infra/rework 次数，不自动派发，派发仍使用恢复时冻结的 DSH 父会话。未排空、待审批、待消费请求、原生仍为 failed，以及其他写入者占用单写槽时拒绝恢复。
+- 父子 skill 合同修订 7 已同步到仓库 references，并安装到 `C:/Users/Kirig/.codex/skills/`，每个目录 5 个文件与源码 SHA-256 一致。备份在 `C:/Users/Kirig/.codex/backups/conductor-skills-20261024T091714Z`。schema 合同复验 **27 passed**。用户级 Cursor MCP 已注册 conductor，原 obsidian 服务器保留；备份在 `C:/Users/Kirig/.cursor/backups/conductor-20261024-171545-9976279b`。当前已打开的聊天须重载 MCP 后才能发现新工具。全量 pytest 与真实 DSH 派发未在本轮执行。随后 Cursor 首次拉起时，工作进程用 `repr(sys.path)` 把可编辑安装的 finder 收成无效路径，父进程报工作进程中断。已改为只传递真实字符串路径并带上仓库根；`tests/test_mcp_stdio.py` 中路径检查、固定项目握手和全局绑定 **3 passed**，输出 `.run-data/tests/0.2.0/cursor-parent-launch`。已连接的 Cursor 进程要再重载一次才会加载这个修复。
+
+## 一键重启并重载 MCP（2026-10-24）
+
+- 桌面底部新增「一键重启」。它重启桌面后端，并向当前项目写入工作进程重启信号；同时只改已注册 Conductor 条目的 `CONDUCTOR_MCP_RELOAD`。Cursor 的 `mcp.json` 与 Codex 的 `config.toml` 中其他服务器的配置值保持不变。设置页原按钮仍只更换工作进程并保留现有 stdio 连接。DSH 插件不重载，任务和审批不自动处理。
+- 复用 `tests/test_panel.py`。命令：`.venv/Scripts/python.exe -m pytest tests/test_panel.py::test_one_click_reload_bumps_conductor_configs_and_preserves_other_servers tests/test_panel.py::test_desktop_plugin_and_human_scopes tests/test_schemas.py -q -p no:cacheprovider --tb=short --basetemp .run-data/tests/0.2.0/mcp-reload`。结果 **29 passed**。其中包含只读/插件令牌与浏览器 Origin 拒绝、同一 request_id 不重复改代次、损坏的 mcp.json 不改写，以及夹具里的其他服务器密钥保留。没有调用模型，没有改用户主目录或游戏账本。
+- 已重新构建并部署桌面 Release。用临时项目和临时 `CURSOR_HOME` / `CODEX_HOME` 运行 `--smoke-reload`，进程退出 0。底部按钮实际点击后，桌面后端 PID 由 18836 变为 49568；状态为已请求 Cursor 重新加载 MCP，并更新了 Codex 配置。夹具中的 Conductor 代次两边一致，其他服务器条目仍在。截图与回执在 `.run-data/ui/0.2.0/mcp-reload/`。这不等于用户人工接受界面。用户自己的 Cursor `mcp.json` 没有写入 `CONDUCTOR_MCP_RELOAD`。
+
+## 重启改动独立复查（2026-10-24）
+
+- 当前未提交工作区的完整套件：`.venv/Scripts/python.exe -m pytest -q -p no:cacheprovider --tb=short --basetemp .run-data/tests/0.2.0/cursor-review-current`，155 passed、1 skipped、3 failed（139.33 秒）。三个失败均为 test_panel HTTP 连接的沙箱 WinError 10013。
+- 在允许 loopback 的上下文仅复验 `tests/test_panel.py`，沿用以上参数并改用 `--basetemp .run-data/tests/0.2.0/cursor-review-panel`，8 passed（4.09 秒）。未重跑其余已通过套件，跳过项为现有 Herdr 实机检查。
+- 另在隔离目录复现失效发现文件阻止启动、第二宿主配置损坏导致部分改写、A/B/A 请求重复执行三项缺陷。结果位于 `.run-data/tests/0.2.0/cursor-review-current/manual-5sakqzbo/`，发现和后续回归归属记录于[异常交接文档第18节](Conductor异常交接-2026-10-23.md)。未新增永久套件或独立 runner，也未改业务代码、真实宿主配置、游戏账本或调用模型。上述缺陷未因现有套件通过而记为已修复。
+- 本轮未重新构建桌面或验证可见窗口、真实宿主 MCP 重连、真实 DSH 派发与审批。此前 GUI smoke 证据维持原有适用范围。
+
+## 重启及 DSH 进度修复（2026-10-24）
+
+- 沿用既有 test_panel / test_mcp_stdio / test_adapters 和由 pytest 调用的 desktop-plugin.test.mjs。补充崩溃恢复、第二宿主失败、交错请求重放、脱敏原生工具配对、运行中进度与审批/终态保持；安装兼容覆盖并入原离线安装测试。没有新套件、共享样本副本或独立 runner，也没有退役现有覆盖。
+- `.venv/Scripts/python.exe -m pytest tests/test_panel.py tests/test_mcp_stdio.py -q -p no:cacheprovider --tb=short --basetemp .run-data/tests/0.2.0/restart-repair-runtime-final`：30 passed（26.67秒）。前次运行一项HTTP连接遇到WinError 10053，复验通过；并发请求断言已对齐原有effect_unknown语义，没有为此修改既有幂等策略。
+- 当前核心修改后的全量入口采用 `--basetemp .run-data/tests/0.2.0/restart-repair-full`，在允许loopback的上下文运行：163 passed、1 skipped（119.85秒）。跳过现有Herdr实机检查。随后安装器兼容旧版缺少可选审批客户端的收口，复用 `tests/test_adapters.py::test_desktop_plugin_lifecycle_in_mock_native_host`，输出 `restart-repair-plugin-final`：1 passed（14.79秒）。
+- 原生已部署桌面运行现有 `--smoke-reload`，临时 `CURSOR_HOME` / `CODEX_HOME` 指向 `.run-data/ui/0.2.0/restart-repair/` 下的夹具；退出0、后端32596→22912、窗口可见且加载7项夹具任务，回执和截图在同目录capture。Rust/Qt未改，无需重新构建。本轮仍未验证真实宿主模型调用或真实提权审批。
+- 已在无未排空执行时升级并重载原生DSH插件，两项目报告新revision；证据在 `.run-data/tests/0.2.0/restart-repair-installed/plugin-reload.json`。模型执行行为由模拟宿主验证，真实任务中的新进度尚待后续实测。没有派发游戏任务或修改游戏源码。具体变更与安装备份见[交接文档第19节](Conductor异常交接-2026-10-23.md)。
+
+## 异常恢复机制收口与真实游戏派发（2026-10-24）
+
+- 继续维护 test_fsm_integration_mock / test_idempotency / test_adapters 及其原 Node 生命周期入口，新增或扩充审查失效后重新验收、原执行未排空拒绝整改、整改失败原子回滚/跨连接竞争、派发前取消及恢复。复用原 fixture，无新套件、依赖或数据库表。
+- 复现输出 `recovery-audit-before`（5项失败）、`recovery-queued-before`（1项失败）；Node 队列取消复现确认缺少空审批列表。直接使用沙箱 TEMP 时一次Node目录重命名遇到EPERM，未将其记作产品缺陷；将TEMP限定到现有测试根后确认了真实契约失败。
+- 受影响最终套件：`.venv/Scripts/python.exe -m pytest tests/test_fsm_integration_mock.py tests/test_idempotency.py tests/test_adapters.py -q -p no:cacheprovider --tb=short --basetemp .run-data/tests/0.2.0/recovery-audit-final`，83 passed、1 skipped（64.28秒）。
+- 最终完整入口使用 `--basetemp .run-data/tests/0.2.0/recovery-final-full`，在允许loopback上下文运行：169 passed、1 skipped（122.96秒）。跳过的仍为未启用的Herdr实机检查。此前的 `recovery-audit-full`（168 passed、1 skipped）为派发前恢复修复之前的中间结果，不替代最终门禁。
+- 新插件已备份更新并热加载；当前MCP工作进程重启后保留游戏绑定。正式 DSH 游戏尝试a3的实际工具调用、返回及进行中工具信息已通过原 status/wait 读到；有效模型agent2/ds-4.1-f，未声明effort。安装及真实观察在 `.run-data/tests/0.2.0/recovery-installed/`，详细事实见[交接文档第20节](Conductor异常交接-2026-10-23.md)。游戏代码、Unity门禁及Player验收仍需独立验证，不能用桥接测试通过代替。
+
+## 桥接基础框架与SG真实闭环（2026-10-24，未运行Unity）
+
+- 复用现有分类共享样本、test_adapters、test_fsm_integration_mock、test_mcp_stdio及Node插件生命周期套件。补充绝对reset_at秒/毫秒和过期限额、旧失败只读派生退避、零工具配置失败恢复、不同provider/model的退避隔离，以及Windows原子rename两次短暂占用后的启动/不重派验证；无新套件、依赖或数据库表。
+- Python离线构建：`python -m pip wheel . --no-deps --no-build-isolation --no-index --no-cache-dir --wheel-dir .run-data/packages`。将本次进程TEMP/TMP设置到 `.run-data/packages/build-temp`；系统沙箱TEMP的首次pip写入被拒绝，未修改ACL或安装依赖。DSH包用 `npm --cache .run-data/npm-cache pack ./plugins/conductor-dsh --pack-destination .run-data/packages --offline`。
+- 新增在原stdio suite中的wheel验收，设置 `CONDUCTOR_WHEEL` 为本次wheel绝对路径；隔离解包后实际启动MCP，验证资源、32工具目录、绑定、模拟派发、交付、父侧验收、重启保留绑定/状态。不设置该变量时跳过此构建产物检查，不自动重打包或调用模型。
+- 最终完整入口：`$env:CONDUCTOR_WHEEL = (Resolve-Path .run-data/packages/agent_bridge-0.2.0-py3-none-any.whl).Path` 后执行 `.venv/Scripts/python.exe -m pytest -q -p no:cacheprovider --tb=short --basetemp .run-data/tests/0.2.0/foundation-release-verified`。允许loopback上下文结果 **178 passed、1 skipped，120.36秒**。跳过现有Herdr实机检查。此前foundation-release-final的177 passed/1 skipped/1 failed是Windows短暂占用修复前结果，已保留；定向注入两次EPERM复验通过后再运行上述最终全量。
+- `scripts/build-desktop.ps1 -Deploy` 成功；现有GUI `--smoke-restart --smoke-reload` 在临时项目/宿主配置运行，退出0，保留任务和选择，后端52140→58408，再58408→60208。结果 `.run-data/ui/0.2.0/foundation/`，未改用户真实Codex/Cursor配置，未触发真实审批。
+- 实际DSH独立桥接任务 `bridge-foundation-live-20261024-a4` 使用agent2/deepseek-v4.1-flash-sg（显示名称Deepseek-V4.1-Flashsg）完成9次工具调用及标准交付，父侧独立核对55字节nonce、SHA256、原生pwsh、schema和受保护文件，正式accepted，独立需求done。游戏P1未验收且未派发下游。证据 `.run-data/tests/0.2.0/foundation-installed/live-review.json` 及该attempt的parent-review.log。
+- 最后仅热加载Windows原子写入修复，两个实际项目presence都报告当前源码revision。真实模型任务的revision与最后部署revision分别保留，不把夹具中的占用注入当成真实模型故障。当前wheel/tgz/桌面哈希及源码/资源一致性在 `.run-data/packages/package-verification.json`。真实提权审批仍未触发；现有审批夹具通过不代表真实原生提权执行已联通。详细故障和恢复顺序见[交接文档第21节](Conductor异常交接-2026-10-23.md)。

@@ -15,7 +15,11 @@ Rust 标准库负责专属 Python 服务生命周期、仅 loopback 的 HTTP 传
 
 Qt 使用动态链接。分发 Qt 运行库时应随包提供对应许可证/第三方声明并满足所用 Qt 发行许可；当前目录是开发运行产物，未宣称完成公开分发合规打包。架构参考 [Qt Widgets 官方文档](https://doc.qt.io/qt-6/qtwidgets-index.html) 与 [Rust staticlib 官方说明](https://doc.rust-lang.org/reference/linkage.html)。
 
-启动时 `.conductor/approval-bridge.json` 以独占方式创建，只允许一个桌面审批服务。正常退出后自动移除。异常遗留时先核对其中 PID 的真实命令行与服务状态，再处理该发现文件，不能按 PID 盲杀或自动接管仍运行的实例。
+启动时复用账本事务串行检查 `.conductor/approval-bridge.json`。旧 PID 仍存活或无法确认退出时拒绝接管；确认已退出后，将发现文件保留为 `approval-bridge.stale.json` 再创建新实例。正常退出自动移除本实例的发现文件，不结束其他进程。
+
+“连接与设置 → 重启 Conductor 服务”会等待当前界面请求/审批决定结束，重新启动专属 Python 后端并恢复连接，保留窗口中的任务选择。按钮显示忙碌状态并防止重复点击，失败后可重试；任务和审批不自动处理。当前项目的新版 MCP supervisor 会在各自调用完成后更换工作进程，其他项目不受影响。正在运行的 DSH/Herdr 原生任务继续执行，DSH 插件本身不重载。
+
+窗口底部的「一键重启」执行同样的桌面重启，并额外把已注册的 Cursor `mcp.json`、Codex `config.toml` 中 Conductor 条目的 `CONDUCTOR_MCP_RELOAD` 换成新代次。两个配置先完成解析；写入失败时恢复本次已写入且未被其他程序再次修改的配置。Cursor 监视配置后会重新拉起 Conductor MCP；Codex 在下次读取配置时使用新代次。其他 MCP 服务器的配置值保持不变。请求回执复用已有持久幂等账本，A/B/A 重放也不再次修改代次；失败后重试用新 request_id。DSH 插件不重载。主控也可用 conductor_restart 单独更新本连接，通过 runtime_tools/runtime_call 访问新增业务工具，不依赖宿主缓存刷新；首次从旧 MCP 升级需将旧连接重连一次，之后无需重启 Codex 应用。
 
 审批插件接入见 [APPROVAL_BRIDGE.md](../docs/APPROVAL_BRIDGE.md)。当前 DSH 提权插件由用户另行开发；本项目提供协议与客户端，尚未把真实 DSH 提权接上或替用户批准。
 
@@ -27,6 +31,12 @@ Qt 使用动态链接。分发 Qt 运行库时应随包提供对应许可证/第
 
 验证范围、现有测试入口和未完成项统一见 [TESTING.md](../docs/TESTING.md)。
 
-可给上述 GUI 命令加 `--window-size 960x760` 检查窄窗口。`--smoke-output` 另输出 workbench.png、navigation-collapsed.png、both-collapsed.png 和 workbench.json，检查两处折叠/恢复、折叠后导航、Agent 连线树始终展开、Agent 范围筛选、空搜索结果、图节点真实鼠标点击、刷新选择保留、卡片重叠和内容边界；不执行审批。
+给现有 smoke 加 `--smoke-restart` 会真实点击上述按钮，再执行原工作台/窗口检查；额外输出 restart.json 和 restart-settings.png。验证后端 PID 改变且与新服务一致、任务/选择保留及自动重连，不点击允许或拒绝审批。
+
+`--smoke-reload` 点击底部「一键重启」，写出 reload.json 和 reload.png。它使用进程环境中的 `CURSOR_HOME` / `CODEX_HOME`。验收时把这两个变量指到临时目录，避免改写用户主目录里的 MCP 配置。
+
+可给上述 GUI 命令加 `--window-size 960x760` 检查窄窗口。`--smoke-output` 输出 workbench.png、navigation-collapsed.png、both-collapsed.png 和 workbench.json，检查整栏折叠/恢复、折叠后导航、Agent 灰色连线、筛选、空搜索结果、图节点鼠标点击、刷新选择保留、卡片重叠和内容边界；不执行审批。
+
+Agent 树为主控 → 按 session ID 分组的子 Agent → 任务，执行尝试不另占一层；双击主控/子 Agent 名称行进行两级折叠，无 ＋/－ 按钮，保留三档概览。现有 smoke 的 hierarchy.json 验证实际单击筛选、双击折叠、左右键、刷新保持、父子折叠独立、汇总展开、未派发任务和隔离的第二主控 UI 夹具。截图 child-tasks-collapsed.png、controller-collapsed.png、agents-only.png、controllers-only.png 展示不同层级；模拟第二主控只在内存视图内，不写入真实账本或派发任务。
 
 窗口使用同背景色的自定义顶区，三个窗口按钮贴紧右上角。现有 smoke 同时输出 chrome.json、chrome-restored.png 和 close.json，实际点击最大化/还原/最小化按钮，检查 Windows 拖动/缩放命中与最大化工作区；`--smoke-close-ms` 经关闭按钮正常退出窗口。正常交互时保留系统应用名称供任务切换使用。

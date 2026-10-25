@@ -6,6 +6,7 @@ import re
 import pytest
 
 from conductor.workspaces import WorkspaceManager, git, is_repo, snapshot
+from conductor.errors import ConductorError
 
 
 def repository(tmp_path):
@@ -58,6 +59,24 @@ def test_snapshot_tracks_source_but_not_bridge_artifacts(tmp_path):
     assert snapshot(project) == before
     (project / "base.txt").write_text("changed", encoding="utf-8")
     assert snapshot(project) != before
+
+
+@pytest.mark.parametrize("change", ["modified", "untracked", "deleted"])
+def test_dirty_source_cannot_silently_dispatch_head_worktree(tmp_path, change):
+    project = repository(tmp_path)
+    head = git(project, "rev-parse", "HEAD")
+    if change == "modified":
+        (project / "base.txt").write_text("uncommitted", encoding="utf-8")
+    elif change == "untracked":
+        (project / "new-framework.cs").write_text("new framework", encoding="utf-8")
+    else:
+        (project / "base.txt").unlink()
+    original = git(project, "status", "--porcelain")
+    with pytest.raises(ConductorError, match="未提交"):
+        WorkspaceManager(project, "worktree").prepare("dirty-a1", [])
+    assert not (project / ".conductor/worktrees/dirty-a1").exists()
+    assert WorkspaceManager(project, "shared").prepare("shared-a1", [])["cwd"] == str(project)
+    assert git(project, "status", "--porcelain") == original and git(project, "rev-parse", "HEAD") == head
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows native sandbox directory provisioning")

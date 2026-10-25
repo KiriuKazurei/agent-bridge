@@ -1,12 +1,1 @@
-[mcp_servers.conductor]
-command = 'E:\AI\agent bridge\.venv\Scripts\python.exe'
-args = [
-  "-m", "conductor.mcp_server",
-  "--project", 'E:\AI\agent bridge',
-  "--host", "codex",
-  "--owner", "main",
-  "--role", "brain",
-  "--session-binding", "user_bound",
-  "--session-id", "codex-main-1",
-  "--access", "write",
-]
+

@@ -104,6 +104,7 @@ class WorkspaceManager:
     def prepare(self, attempt_id: str, dependencies: list[dict], previous: dict | None = None, *, native_windows_acl=False) -> dict:
         if not self.isolated:
             return {"cwd": str(self.project), "workspace_mode": "shared"}
+        self.preflight()
         # Uncommitted source work is preserved; workers use an explicit committed baseline.
         base = git(self.project, "rev-parse", "HEAD")
         path = self.project / ".conductor" / "worktrees" / attempt_id
@@ -125,6 +126,11 @@ class WorkspaceManager:
         return {"cwd": str(path), "workspace_mode": "worktree", "branch": branch,
                 "base_commit": base, "dependency_commits": commits,
                 **({"windows_acl": prepare_windows_acl(path)} if native_windows_acl else {})}
+
+    def preflight(self) -> None:
+        if self.isolated and git(self.project, "status", "--porcelain", "--untracked-files=all", "--", ".",
+                ":(exclude).conductor", ":(exclude).run-data"):
+            raise ConductorError("workspace_dirty", "项目有未提交或未跟踪源码，HEAD worktree 不包含这些内容。请明确选择 shared 串行执行，或自行准备已提交基线；未派发模型任务。")
 
     def record_result(self, runtime: dict, attempt_id: str) -> str | None:
         if runtime.get("workspace_mode") != "worktree":

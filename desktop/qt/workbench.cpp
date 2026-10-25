@@ -35,6 +35,44 @@ QString shortSession(QString value) {
     if (value.startsWith("session-")) value = value.mid(8);
     return value.size() > 17 ? value.left(8) + "…" + value.right(5) : value;
 }
+// The navigation tree groups tasks by the bound Harness session, not by attempt.
+// Raw attempts and native child-session metadata remain in state/task detail.
+QJsonArray sessionAgents(const QJsonArray &source, QJsonArray &tasks) {
+    QMap<QString, QJsonObject> nodes, sessions;
+    QMap<QString, QString> attemptSessions;
+    QJsonArray result;
+    for (const auto &value : source) {
+        const auto node = value.toObject(); nodes.insert(str(node, "id"), node);
+        if (str(node, "kind") == "controller") result.append(node);
+    }
+    for (const auto &value : source) {
+        const auto attempt = value.toObject(); if (str(attempt, "kind") != "worker") continue;
+        const auto parent = nodes.value(str(attempt, "parent_id"));
+        const bool bound = str(parent, "kind") == "native_parent";
+        const auto session = str(bound ? parent : attempt, "session_id");
+        if (session.isEmpty()) continue; // Missing metadata must not invent an Agent.
+        const auto controller = bound ? str(parent, "parent_id") : str(attempt, "parent_id");
+        const auto id = bound ? str(parent, "id") : "session:" + controller + ":" + str(attempt, "host") + ":" + session;
+        attemptSessions.insert(str(attempt, "id"), id);
+        auto group = sessions.value(id, QJsonObject{{"id", id}, {"kind", "worker"}, {"parent_id", controller},
+            {"host", str(attempt, "host")}, {"session_id", session}, {"label", str(attempt, "host").toUpper() + " · 执行会话"},
+            {"latest", false}, {"task_ids", QJsonArray{}}, {"current_task_ids", QJsonArray{}}});
+        auto ids = group.value("task_ids").toArray();
+        auto currentIds = group.value("current_task_ids").toArray();
+        for (const auto &task : attempt.value("task_ids").toArray()) {
+            if (!ids.contains(task)) ids.append(task);
+            if (attempt.value("latest").toBool() && !currentIds.contains(task)) currentIds.append(task);
+        }
+        group.insert("task_ids", ids); group.insert("current_task_ids", currentIds);
+        group.insert("latest", group.value("latest").toBool() || attempt.value("latest").toBool());
+        sessions.insert(id, group);
+    }
+    for (const auto &node : sessions) result.append(node);
+    for (int i = 0; i < tasks.size(); ++i) {
+        auto task = tasks[i].toObject(); task.insert("worker_id", attemptSessions.value(str(task, "worker_id"))); tasks[i] = task;
+    }
+    return result;
+}
 QFrame *pane(const QString &title, QWidget *body, QWidget *parent = nullptr) {
     auto *frame = new QFrame(parent); frame->setObjectName("workPane");
     auto *layout = new QVBoxLayout(frame); layout->setContentsMargins(12, 10, 12, 12); layout->setSpacing(8);
@@ -76,8 +114,30 @@ AgentTree::AgentTree(QWidget *parent) : QTreeWidget(parent) {
     setObjectName("agentTree"); setItemDelegate(new AgentDelegate(this));
     setItemsExpandable(false); setExpandsOnDoubleClick(false); setIndentation(18);
 }
+bool AgentTree::canFold(const QModelIndex &index) {
+    const auto kind = index.data(Qt::UserRole + 3).toString();
+    return (kind == "controller" || kind == "worker") && index.model()->rowCount(index) > 0;
+}
+void AgentTree::setFolded(QTreeWidgetItem *item, bool folded) {
+    if (!item || !canFold(indexFromItem(item))) return;
+    item->setExpanded(!folded);
+    if (foldChanged) foldChanged(item->data(0, Qt::UserRole).toString(), folded);
+}
+void AgentTree::mouseDoubleClickEvent(QMouseEvent *event) {
+    const auto index = indexAt(event->position().toPoint());
+    if (event->button() == Qt::LeftButton && index.isValid() && canFold(index)) {
+        setFolded(itemFromIndex(index), isExpanded(index)); event->accept(); return;
+    }
+    QTreeWidget::mouseDoubleClickEvent(event);
+}
+void AgentTree::keyPressEvent(QKeyEvent *event) {
+    if ((event->key() == Qt::Key_Left || event->key() == Qt::Key_Right) && currentItem() && canFold(currentIndex())) {
+        setFolded(currentItem(), event->key() == Qt::Key_Left); event->accept(); return;
+    }
+    QTreeWidget::keyPressEvent(event);
+}
 void AgentTree::drawBranches(QPainter *painter, const QRect &rect, const QModelIndex &index) const {
-    // Always-visible lineage: no native disclosure arrows, even on parent nodes.
+    // Gray lineage remains visible without disclosure controls.
     painter->save(); painter->setPen(QPen(QColor(Theme::connector), 1));
     const int mid = rect.center().y(), x = rect.right() - indentation() / 2;
     if (index.parent().isValid()) {
@@ -193,11 +253,14 @@ Workbench::Workbench(QWidget *parent) : QWidget(parent) {
     auto *progressRow = new QHBoxLayout; progressSummary->setObjectName("muted"); progressRow->addWidget(progressSummary);
     progressRow->addStretch(); progress->setTextVisible(false); progress->setAccessibleName("任务验收完成数"); progress->setFixedSize(140, 4); progressRow->addWidget(progress); layout->addLayout(progressRow);
     auto *agentBody = new QWidget; auto *agentLayout = new QVBoxLayout(agentBody); agentLayout->setContentsMargins(0, 0, 0, 0); agentLayout->setSpacing(6);
+    treeDepth->addItems({"显示任务", "仅看 Agent", "仅看主控"}); treeDepth->setPlaceholderText("自定义层级"); treeDepth->setAccessibleName("Agent 树显示层级");
+    agentLayout->addWidget(treeDepth);
     agents->setHeaderHidden(true); agents->setColumnCount(1); agents->setRootIsDecorated(true);
     agents->setAccessibleName("父子 Agent 调度树"); agents->setWordWrap(false); agents->setUniformRowHeights(true); agents->setMinimumWidth(190);
     agents->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff); agents->setTextElideMode(Qt::ElideRight); agents->setSelectionMode(QAbstractItemView::SingleSelection);
-    agentLayout->addWidget(agents, 1); history->setAccessibleName("显示已替换的历史执行尝试"); agentLayout->addWidget(history);
-    auto *treeLegend = label("点击节点筛选关联任务\n连线表示原生父子会话", "muted"); treeLegend->setWordWrap(true); agentLayout->addWidget(treeLegend);
+    agents->setAccessibleDescription("单击筛选任务，双击主控或子 Agent 折叠展开；左右键同样可用。");
+    agentLayout->addWidget(agents, 1); history->setAccessibleName("显示历史执行会话及其关联任务"); agentLayout->addWidget(history);
+    auto *treeLegend = label("单击名称筛选 · 双击收起展开\n左右键切换层级 · 灰线表示关系", "muted"); treeLegend->setWordWrap(true); agentLayout->addWidget(treeLegend);
     agentPane = pane("Agent 关系", agentBody); agentPane->setMinimumWidth(240);
     split->setChildrenCollapsible(false); split->addWidget(agentPane);
     auto *right = new QSplitter(Qt::Vertical); right->setChildrenCollapsible(false);
@@ -230,6 +293,13 @@ Workbench::Workbench(QWidget *parent) : QWidget(parent) {
     connect(reset, &QPushButton::clicked, this, [this]() { resetScope(); });
     connect(history, &QCheckBox::toggled, this, [this]() { renderAgents(); renderCards(); });
     connect(agents, &QTreeWidget::currentItemChanged, this, [this](QTreeWidgetItem *item) { if (!rebuilding) scopeChanged(item); });
+    agents->foldChanged = [this](const QString &id, bool folded) {
+        if (folded) collapsedNodes.insert(id); else collapsedNodes.remove(id);
+        { QSignalBlocker blocker(treeDepth); treeDepth->setCurrentIndex(-1); }
+        normalizeScope();
+        renderCards(); renderSelection();
+    };
+    connect(treeDepth, &QComboBox::currentIndexChanged, this, [this](int depth) { if (depth >= 0) setHierarchyDepth(depth); });
     connect(description, &QTextBrowser::anchorClicked, this, [this](const QUrl &url) { if (url.scheme() == "task") selectTask(QUrl::fromPercentEncoding(url.toString().mid(5).toUtf8()), true); });
     connect(fitButton, &QPushButton::clicked, this, [this]() { dependency->fit(); });
     dependency->taskSelected = [this](const QString &id) { selectTask(id, true); };
@@ -249,6 +319,8 @@ void Workbench::setState(const QJsonObject &value) {
     state = value; const auto projection = value.value("workbench").toObject();
     const auto signature = QJsonDocument(projection).toJson(QJsonDocument::Compact); if (signature == renderedState) return;
     renderedState = signature; taskModels = projection.value("tasks").toArray(); agentModels = projection.value("agents").toArray(); edgeModels = projection.value("edges").toArray();
+    agentModels = sessionAgents(agentModels, taskModels);
+    if (treeDepth->currentIndex() >= 0) applyHierarchyDepth(treeDepth->currentIndex());
     tasksById.clear(); for (const auto &v : taskModels) tasksById.insert(str(v.toObject(), "task_id"), v.toObject());
     const auto totals = projection.value("progress").toObject(); const int total = totals.value("total").toInt(), accepted = totals.value("accepted").toInt();
     progress->setRange(0, qMax(1, total)); progress->setValue(accepted);
@@ -278,39 +350,95 @@ void Workbench::setState(const QJsonObject &value) {
 
 void Workbench::renderAgents() {
     rebuilding = true; QSignalBlocker blocker(agents);
-    const int scroll = agents->verticalScrollBar()->value(); agents->clear(); agentRows.clear();
-    for (const auto &v : agentModels) {
-        const auto node = v.toObject(); const auto kind = str(node, "kind"); if (kind == "worker" && !node.value("latest").toBool() && !history->isChecked()) continue;
+    const int scroll = agents->verticalScrollBar()->value(); agents->clear(); agentRows.clear(); agentsById.clear();
+    for (const auto &value : agentModels) { const auto node = value.toObject(); agentsById.insert(str(node, "id"), node); }
+    QMap<QString, int> controllerNames;
+    for (const auto &value : agentModels) { const auto node = value.toObject(); if (str(node, "kind") == "controller") ++controllerNames[str(node, "label")]; }
+    QMap<QString, int> workerCounts;
+    for (const auto &value : agentModels) {
+        auto node = value.toObject(); if (str(node, "kind") != "worker" || !node.value("latest").toBool()) continue;
+        for (int limit = 0; limit < agentModels.size(); ++limit) {
+            const auto parent = str(node, "parent_id"); if (!agentsById.contains(parent)) break;
+            node = agentsById.value(parent);
+            if (str(node, "kind") == "controller") { ++workerCounts[parent]; break; }
+        }
+    }
+    for (const auto &value : agentModels) {
+        auto node = value.toObject(); const auto kind = str(node, "kind");
+        if (kind == "worker" && !node.value("latest").toBool() && !history->isChecked()) continue;
+        if (kind == "worker" && !history->isChecked()) node.insert("task_ids", node.value("current_task_ids"));
         const auto id = str(node, "id"), parentId = str(node, "parent_id");
         auto *row = parentId.isEmpty() || !agentRows.contains(parentId) ? new QTreeWidgetItem(agents) : new QTreeWidgetItem(agentRows.value(parentId));
         QString title = str(node, "label");
-        if (kind == "worker") {
-            const QString host = str(node, "host").toUpper();
-            if (title.startsWith(host + " ", Qt::CaseInsensitive)) title = title.mid(host.size()).trimmed();
-            title = host + " · " + title;
-        }
+        if (kind == "controller" && controllerNames.value(title) > 1) title += " · " + (str(node, "session_id").isEmpty() ? id.right(6) : shortSession(str(node, "session_id")));
         if (!node.value("latest").toBool()) title = "历史 · " + title;
-        const QString sub = kind == "worker" ? statusName(str(node, "status")) + " · a" + QString::number(node.value("attempt_seq").toInt())
-            : kind == "controller" ? "主控 · " + QString::number(node.value("task_ids").toArray().size()) + " 个任务"
+        const int count = node.value("task_ids").toArray().size();
+        const QString sub = kind == "worker" ? shortSession(str(node, "session_id")) + QString(" · %1 个任务").arg(count)
+            : kind == "controller" ? QString("主控 · %1 个子 Agent · %2 个任务").arg(workerCounts.value(id)).arg(count)
             : "桥接入口 · " + shortSession(str(node, "session_id"));
-        row->setText(0, title + "\n" + sub); row->setData(0, Qt::UserRole, id); row->setData(0, Qt::UserRole + 1, node.value("task_ids").toArray().toVariantList());
-        row->setToolTip(0, title + "\n" + sub + "\n会话：" + str(node, "session_id") + "\n" + str(node, "attempt_id"));
-        row->setSizeHint(0, QSize(205, 56));
-        row->setExpanded(true); agentRows.insert(id, row);
-        if (id == scopeId) agents->setCurrentItem(row);
+        row->setText(0, title + "\n" + sub); row->setData(0, Qt::UserRole, id);
+        row->setData(0, Qt::UserRole + 1, node.value("task_ids").toArray().toVariantList()); row->setData(0, Qt::UserRole + 3, kind);
+        if (kind == "controller") row->setData(0, Qt::UserRole + 5, workerCounts.value(id));
+        row->setToolTip(0, title + "\n" + sub + "\n会话：" + str(node, "session_id") + "\n" + str(node, "label") + "\n" + str(node, "attempt_id"));
+        row->setSizeHint(0, QSize(205, 56)); agentRows.insert(id, row); agentsById.insert(id, node);
+    }
+    auto addTask = [this](const QString &parentId, const QString &taskId) {
+        if (!agentRows.contains(parentId) || !tasksById.contains(taskId)) return;
+        const auto task = tasksById.value(taskId); const auto key = "task:" + parentId + ":" + taskId;
+        auto *row = new QTreeWidgetItem(agentRows.value(parentId));
+        row->setText(0, str(task, "title").simplified() + "\n任务 · " + statusName(str(task, "status")));
+        row->setData(0, Qt::UserRole, key); row->setData(0, Qt::UserRole + 1, QVariantList{taskId});
+        row->setData(0, Qt::UserRole + 3, "task"); row->setData(0, Qt::UserRole + 4, taskId);
+        row->setToolTip(0, str(task, "title") + "\n任务：" + taskId); row->setSizeHint(0, QSize(205, 52)); agentRows.insert(key, row);
+    };
+    for (const auto &value : agentModels) {
+        const auto node = agentsById.value(str(value.toObject(), "id")); if (str(node, "kind") != "worker") continue;
+        for (const auto &taskId : node.value("task_ids").toArray()) addTask(str(node, "id"), taskId.toString());
+    }
+    for (const auto &value : taskModels) {
+        const auto task = value.toObject(); if (str(task, "worker_id").isEmpty()) addTask(str(task, "controller_id"), str(task, "task_id"));
+    }
+    for (auto it = agentRows.begin(); it != agentRows.end(); ++it) {
+        it.value()->setExpanded(!collapsedNodes.contains(it.key()));
+        if (it.value()->data(0, Qt::UserRole + 3).toString() == "task" && it.value()->parent()
+            && it.value()->parent()->data(0, Qt::UserRole + 3).toString() == "controller") it.value()->setHidden(!directTasksVisible);
     }
     if (!scopeId.isEmpty() && !agentRows.contains(scopeId)) scopeId.clear();
+    normalizeScope();
     agents->verticalScrollBar()->setValue(scroll); rebuilding = false;
+}
+
+QString Workbench::foldedGroup(const QJsonObject &task) const {
+    for (const auto *key : {"controller_id", "worker_id"}) {
+        const auto id = str(task, key); if (collapsedNodes.contains(id)) return id;
+    }
+    if (!directTasksVisible && str(task, "worker_id").isEmpty()) return str(task, "controller_id");
+    return {};
+}
+void Workbench::applyHierarchyDepth(int depth) {
+    directTasksVisible = depth == 0;
+    for (const auto &value : agentModels) {
+        const auto node = value.toObject(); const auto kind = str(node, "kind"), id = str(node, "id");
+        if (kind != "controller" && kind != "worker") continue;
+        const bool folded = kind == "controller" ? depth == 2 : depth > 0;
+        if (folded) collapsedNodes.insert(id); else collapsedNodes.remove(id);
+    }
+}
+void Workbench::setHierarchyDepth(int depth) {
+    applyHierarchyDepth(depth); renderAgents(); renderCards(); renderSelection();
 }
 
 void Workbench::renderCards() {
     const int scroll = cardScroll->verticalScrollBar()->value();
     const QString focused = qApp->focusWidget() ? qApp->focusWidget()->property("taskId").toString() : QString();
     qDeleteAll(cards); cards.clear();
+    qDeleteAll(groupCards); groupCards.clear();
     while (auto *item = cardLayout->takeAt(0)) delete item;
     QSet<QString> scope;
     if (agentRows.contains(scopeId)) for (const auto &id : agentRows.value(scopeId)->data(0, Qt::UserRole + 1).toList()) scope.insert(id.toString());
     const QString query = search->text().trimmed();
+    QMap<QString, QJsonArray> foldedTasks;
+    int matched = 0, foldedCount = 0;
     for (const auto &v : taskModels) {
         const auto t = v.toObject(); const auto id = str(t, "task_id"), status = str(t, "status");
         if (!scopeId.isEmpty() && !scope.contains(id)) continue;
@@ -321,6 +449,9 @@ void Workbench::renderCards() {
         if (filter == 2 && !QStringList{"running", "dispatched", "cancelling"}.contains(status)) continue;
         if (filter == 3 && !QStringList{"pending", "ready"}.contains(status)) continue;
         if (filter == 4 && status != "accepted") continue; if (filter == 5 && status != "cancelled") continue;
+        ++matched;
+        const auto group = foldedGroup(t);
+        if (!group.isEmpty()) { foldedTasks[group].append(t); ++foldedCount; continue; }
         auto *card = new QPushButton(cardHost); card->setObjectName("taskCard"); card->setCheckable(true); card->setChecked(id == selectedId);
         card->setProperty("taskId", id); card->setProperty("tone", tone(status)); card->setFixedHeight((compact ? 168 : 184) + (t.value("pending_approvals").toInt() ? 26 : 0)); card->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
         card->setAccessibleName(str(t, "title") + "，" + statusName(status)); card->setAccessibleDescription(str(t.value("phase").toObject(), "label") + "；" + str(t, "controller_label"));
@@ -346,11 +477,39 @@ void Workbench::renderCards() {
         for (auto *child : card->findChildren<QWidget *>()) child->setAttribute(Qt::WA_TransparentForMouseEvents);
         connect(card, &QPushButton::clicked, this, [this, id]() { selectTask(id); }); cards.insert(id, card);
     }
-    QString scopeText = QString("%1  ·  %2 / %3 个任务").arg(scopeId.isEmpty() ? "所有任务" : agentRows.value(scopeId)->text(0).section('\n', 0, 0)).arg(cards.size()).arg(taskModels.size());
+    for (auto it = foldedTasks.begin(); it != foldedTasks.end(); ++it) {
+        const auto id = it.key(); const auto node = agentsById.value(id);
+        auto *card = new QPushButton(cardHost); card->setObjectName("taskCard"); card->setFixedHeight(144);
+        card->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed); card->setProperty("groupId", id);
+        auto *body = new QVBoxLayout(card); body->setContentsMargins(14, 12, 14, 12); body->setSpacing(8);
+        body->addWidget(label(str(node, "kind") == "controller" ? "主控 · 任务已收起" : "子 Agent · 任务已收起", "muted"));
+        auto *name = new ElidedLabel; name->setObjectName("cardTitle"); name->setText(agentRows.value(id)->text(0).section('\n', 0, 0)); name->setFixedHeight(26); body->addWidget(name);
+        int accepted = 0, attention = 0;
+        for (const auto &value : it.value()) { const auto status = str(value.toObject(), "status"); accepted += status == "accepted"; attention += tone(status) == "warning" || tone(status) == "danger"; }
+        auto *counts = new ElidedLabel; counts->setObjectName("muted");
+        counts->setText(QString("%1 个匹配任务 / 共 %2 个 · %3 已验收 · %4 需关注").arg(it.value().size()).arg(node.value("task_ids").toArray().size()).arg(accepted).arg(attention));
+        counts->setFixedHeight(24); body->addWidget(counts);
+        body->addWidget(label(str(node, "kind") == "controller"
+            ? QString("%1 个子 Agent · 展开子 Agent").arg(agentRows.value(id)->data(0, Qt::UserRole + 5).toInt()) : "展开查看任务", "muted"));
+        card->setAccessibleName(name->fullValue() + "，" + counts->fullValue() + "，展开任务"); card->setToolTip(card->accessibleName());
+        for (auto *child : card->findChildren<QWidget *>()) child->setAttribute(Qt::WA_TransparentForMouseEvents);
+        connect(card, &QPushButton::clicked, this, [this, id]() {
+            QTimer::singleShot(0, this, [this, id]() {
+                if (!agentRows.contains(id)) return;
+                if (!collapsedNodes.contains(id) && !directTasksVisible) {
+                    directTasksVisible = true; { QSignalBlocker blocker(treeDepth); treeDepth->setCurrentIndex(-1); }
+                    renderAgents(); renderCards(); renderSelection();
+                } else agents->setFolded(agentRows.value(id), false);
+            });
+        }); groupCards.insert(id, card);
+    }
+    QString scopeText = QString("%1  ·  %2 / %3 个任务").arg(scopeId.isEmpty() ? "所有任务" : agentRows.value(scopeId)->text(0).section('\n', 0, 0)).arg(matched).arg(taskModels.size());
+    if (foldedCount) scopeText += QString(" · %1 已折叠").arg(foldedCount);
     for (const auto &node : agentModels) if (str(node.toObject(), "id") == scopeId && !node.toObject().value("latest").toBool()) scopeText += "\n历史尝试关联的任务 · 窗格显示当前执行与验收状态";
     scopeLabel->setText(scopeText);
     empty->setText(taskModels.isEmpty() ? "暂无任务计划\n在主控聊天创建计划后，Agent 与任务将出现在这里。" : "当前范围没有匹配的任务\n清空搜索、切换状态或选择“所有 Agent”。");
-    empty->setVisible(cards.isEmpty()); cardScroll->setVisible(!cards.isEmpty()); columnCount = 0; layoutCards();
+    const bool noItems = cards.isEmpty() && groupCards.isEmpty();
+    empty->setVisible(noItems); cardScroll->setVisible(!noItems); columnCount = 0; layoutCards();
     cardScroll->verticalScrollBar()->setValue(scroll); if (cards.contains(focused)) cards.value(focused)->setFocus(Qt::OtherFocusReason);
 }
 
@@ -360,7 +519,13 @@ void Workbench::layoutCards() {
     while (auto *item = cardLayout->takeAt(0)) delete item;
     for (int c = 0; c < 3; ++c) cardLayout->setColumnStretch(c, c < columns ? 1 : 0);
     int index = 0;
-    for (const auto &v : taskModels) { const auto id = str(v.toObject(), "task_id"); if (cards.contains(id)) { cardLayout->addWidget(cards.value(id), index / columns, index % columns, Qt::AlignTop); ++index; } }
+    QSet<QString> placed;
+    for (const auto &v : taskModels) {
+        const auto task = v.toObject(); const auto id = str(task, "task_id"), group = foldedGroup(task);
+        QPushButton *card = cards.value(id, nullptr);
+        if (!group.isEmpty() && groupCards.contains(group) && !placed.contains(group)) { placed.insert(group); card = groupCards.value(group); }
+        if (card) { cardLayout->addWidget(card, index / columns, index % columns, Qt::AlignTop); ++index; }
+    }
 }
 bool Workbench::eventFilter(QObject *watched, QEvent *event) {
     if (watched == cardScroll->viewport() && event->type() == QEvent::Resize) QTimer::singleShot(0, this, [this]() { adaptPanels(); layoutCards(); });
@@ -380,19 +545,38 @@ void Workbench::adaptPanels() {
     }
     renderCards();
 }
-void Workbench::scopeChanged(QTreeWidgetItem *item) { scopeId = item ? item->data(0, Qt::UserRole).toString() : QString(); renderCards(); }
+void Workbench::scopeChanged(QTreeWidgetItem *item) {
+    scopeId = item ? item->data(0, Qt::UserRole).toString() : QString(); renderCards();
+    if (item && item->data(0, Qt::UserRole + 3).toString() == "task") selectTask(item->data(0, Qt::UserRole + 4).toString());
+}
 void Workbench::resetScope() { QSignalBlocker blocker(agents); agents->setCurrentItem(nullptr); scopeId.clear(); renderCards(); }
+void Workbench::normalizeScope() {
+    auto *row = agentRows.value(scopeId, nullptr); auto *visible = row;
+    for (auto *ancestor = row; ancestor; ancestor = ancestor->parent()) {
+        if (ancestor->isHidden()) visible = ancestor->parent();
+        if (ancestor->parent() && !ancestor->parent()->isExpanded()) visible = ancestor->parent();
+    }
+    if (visible) {
+        scopeId = visible->data(0, Qt::UserRole).toString();
+        QSignalBlocker blocker(agents); agents->setCurrentItem(visible);
+    }
+}
 void Workbench::selectTask(const QString &id, bool reveal) {
     if (!tasksById.contains(id)) return;
-    if (reveal && !cards.contains(id)) { search->clear(); statusFilter->setCurrentIndex(0); resetScope(); }
+    if (reveal && !cards.contains(id)) {
+        const auto task = tasksById.value(id); collapsedNodes.remove(str(task, "controller_id")); collapsedNodes.remove(str(task, "worker_id"));
+        if (str(task, "worker_id").isEmpty()) directTasksVisible = true;
+        renderAgents(); search->clear(); statusFilter->setCurrentIndex(0); resetScope();
+    }
     selectedId = id; for (auto it = cards.begin(); it != cards.end(); ++it) it.value()->setChecked(it.key() == id);
     if (cards.contains(id)) QTimer::singleShot(0, this, [this, id]() { if (cards.contains(id)) cardScroll->ensureWidgetVisible(cards.value(id), 10, 10); });
     renderSelection(); selectedVersion = QJsonDocument(tasksById.value(id)).toJson(QJsonDocument::Compact); if (taskSelected) taskSelected(id);
 }
 void Workbench::renderSelection() {
     const auto t = tasksById.value(selectedId); selectionTitle->setText(t.isEmpty() ? "选择任务以查看详情" : str(t, "title"));
+    lowerModes->setVisible(foldedGroup(t).isEmpty());
     QSet<QString> path;
-    QString ancestor = str(t, "worker_id");
+    QString ancestor = "task:" + (str(t, "worker_id").isEmpty() ? str(t, "controller_id") : str(t, "worker_id")) + ":" + selectedId;
     while (agentRows.contains(ancestor) && !path.contains(ancestor)) {
         path.insert(ancestor); auto *parent = agentRows.value(ancestor)->parent(); ancestor = parent ? parent->data(0, Qt::UserRole).toString() : QString();
     }
@@ -450,7 +634,9 @@ QJsonObject Workbench::inspectInteractions() {
     bool agentFilter = true;
     for (const auto &v : agentModels) {
         const auto n = v.toObject(); const auto id = str(n, "id");
-        if (str(n, "kind") == "worker" && agentRows.contains(id)) { agents->setCurrentItem(agentRows.value(id)); agentFilter = cards.size() == 1; break; }
+        if (str(n, "kind") == "worker" && agentRows.contains(id)) {
+            agents->setCurrentItem(agentRows.value(id)); agentFilter = cards.size() == agentRows.value(id)->data(0, Qt::UserRole + 1).toList().size(); break;
+        }
     }
     resetScope(); search->setText("__no_matching_task__"); const bool emptyFilter = cards.isEmpty() && !empty->isHidden(); search->clear();
     if (!original.isEmpty()) selectTask(original, true);
@@ -488,11 +674,123 @@ QJsonObject Workbench::inspectInteractions() {
             }
         }
     }
-    return {{"agent_nodes", agentRows.size()}, {"visible_tasks", cards.size()}, {"task_count", taskModels.size()},
+    int taskNodes = 0; for (auto *row : agentRows) if (row->data(0, Qt::UserRole + 3).toString() == "task") ++taskNodes;
+    return {{"agent_nodes", agentRows.size() - taskNodes}, {"task_nodes", taskNodes}, {"visible_tasks", cards.size()}, {"task_count", taskModels.size()},
         {"selected_task", selectedId}, {"dependency_nodes", dependency->nodeCount()}, {"dependency_edges", dependency->edgeCount()},
         {"agent_filter_ok", agentFilter}, {"search_empty_ok", emptyFilter}, {"selection_retained", retained}, {"columns", columnCount},
         {"graph_click_ok", graphClick}, {"card_overlap_free", noOverlap}, {"card_content_fits", contentFits}, {"compact", compact},
         {"agent_collapse_ok", collapseOk}, {"agent_tree_links", parentLinks},
-        {"agent_tree_always_expanded", allExpanded && !agents->itemsExpandable() && !agents->expandsOnDoubleClick()},
+        {"agent_tree_default_expanded", allExpanded}, {"agent_tree_lines_preserved", !agents->itemsExpandable() && !agents->expandsOnDoubleClick()},
         {"single_line_names_ok", namesElide}, {"elided_name_count", elidedNames}};
+}
+
+QJsonObject Workbench::inspectHierarchy(const QString &captureDirectory) {
+    const auto snapshot = state; const auto savedFold = collapsedNodes; const bool savedDirect = directTasksVisible;
+    const QString original = selectedId, savedScope = scopeId; const int savedDepth = treeDepth->currentIndex();
+    auto settle = []() { QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents); };
+    auto depth = [this, &settle](int value) { treeDepth->setCurrentIndex(value); setHierarchyDepth(value); settle(); };
+    bool singleClickFilters = true, doubleClickOnce = true;
+    auto doubleClickFold = [this, &settle, &singleClickFilters, &doubleClickOnce](const QString &id) {
+        auto *row = agentRows.value(id, nullptr); if (!row) return;
+        agents->scrollToItem(row); settle();
+        const QPointF point = agents->visualItemRect(row).center();
+        const bool expanded = row->isExpanded();
+        QMouseEvent press(QEvent::MouseButtonPress, point, point, Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+        QMouseEvent release(QEvent::MouseButtonRelease, point, point, Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+        QApplication::sendEvent(agents->viewport(), &press); QApplication::sendEvent(agents->viewport(), &release);
+        singleClickFilters &= scopeId == id && row->isExpanded() == expanded;
+        QMouseEvent doubleClick(QEvent::MouseButtonDblClick, point, point, Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+        QApplication::sendEvent(agents->viewport(), &doubleClick); QApplication::sendEvent(agents->viewport(), &release); settle();
+        doubleClickOnce &= row->isExpanded() != expanded;
+    };
+    auto capture = [this, &settle, &captureDirectory](const QString &name) { settle(); window()->grab().save(captureDirectory + "/" + name + ".png"); };
+    auto tasksHidden = [this]() {
+        for (auto *row : agentRows) if (row->data(0, Qt::UserRole + 3).toString() == "task" && !agents->visualItemRect(row).isEmpty()) return false;
+        return true;
+    };
+    QJsonObject result;
+    resetScope(); depth(0);
+    QString worker, controller;
+    for (const auto &value : taskModels) {
+        const auto task = value.toObject();
+        if (!str(task, "worker_id").isEmpty()) { worker = str(task, "worker_id"); controller = str(task, "controller_id"); break; }
+    }
+    bool workerFold = true, rootFold = true, refreshRetains = true, nestedRetains = true, keyboard = true, summaryExpand = true;
+    if (!worker.isEmpty()) {
+        agents->setCurrentItem(agentRows.value(worker));
+        doubleClickFold(worker);
+        workerFold = !agentRows.value(worker)->isExpanded() && groupCards.contains(worker);
+        for (const auto &id : agentsById.value(worker).value("task_ids").toArray()) workerFold &= !cards.contains(id.toString());
+        capture("child-tasks-collapsed");
+        groupCards.value(worker)->click(); settle();
+        summaryExpand = agentRows.value(worker)->isExpanded() && !groupCards.contains(worker);
+        doubleClickFold(worker);
+        auto refreshed = state; auto projection = refreshed.value("workbench").toObject(); projection.insert("_smoke_refresh", 1); refreshed.insert("workbench", projection);
+        setState(refreshed); settle(); refreshRetains = collapsedNodes.contains(worker) && !agentRows.value(worker)->isExpanded() && groupCards.contains(worker);
+        doubleClickFold(controller); rootFold = !agentRows.value(controller)->isExpanded() && groupCards.contains(controller) && !groupCards.contains(worker);
+        projection.insert("_smoke_refresh", 2); refreshed.insert("workbench", projection); setState(refreshed); settle();
+        refreshRetains &= !agentRows.value(controller)->isExpanded() && scopeId == controller && groupCards.contains(controller);
+        capture("controller-collapsed");
+        doubleClickFold(controller); nestedRetains = !agentRows.value(worker)->isExpanded() && groupCards.contains(worker);
+        agents->setCurrentItem(agentRows.value(worker));
+        QKeyEvent right(QEvent::KeyPress, Qt::Key_Right, Qt::NoModifier); QApplication::sendEvent(agents, &right);
+        keyboard = agentRows.value(worker)->isExpanded(); resetScope();
+    }
+    depth(1); const bool agentsOnly = cards.isEmpty() && tasksHidden(); capture("agents-only");
+    bool unassignedExpand = true;
+    for (const auto &value : taskModels) {
+        const auto task = value.toObject(); if (!str(task, "worker_id").isEmpty()) continue;
+        const auto id = str(task, "controller_id");
+        if (groupCards.contains(id)) { groupCards.value(id)->click(); settle(); unassignedExpand = cards.contains(str(task, "task_id")); }
+        break;
+    }
+    depth(2); const bool controllersOnly = cards.isEmpty() && tasksHidden() && groupCards.size() == agents->topLevelItemCount(); capture("controllers-only");
+    depth(0); const bool restored = cards.size() == taskModels.size() && selectedId == original;
+    bool independent = true, incomingPresets = true;
+    if (!controller.isEmpty() && !taskModels.isEmpty()) {
+        auto synthetic = snapshot; auto projection = synthetic.value("workbench").toObject();
+        auto nodes = projection.value("agents").toArray(), tasks = projection.value("tasks").toArray();
+        auto peerTask = tasks.first().toObject(); peerTask.insert("task_id", "smoke-peer-task"); peerTask.insert("controller_id", "controller:smoke-peer"); peerTask.insert("worker_id", "attempt:smoke-peer");
+        peerTask.insert("title", "第二主控的独立任务（仅界面夹具）");
+        nodes.append(QJsonObject{{"id", "controller:smoke-peer"}, {"kind", "controller"}, {"label", str(agentsById.value(controller), "label")}, {"session_id", "session-ui-peer"},
+            {"latest", true}, {"task_ids", QJsonArray{"smoke-peer-task"}}});
+        nodes.append(QJsonObject{{"id", "attempt:smoke-peer"}, {"kind", "worker"}, {"parent_id", "controller:smoke-peer"}, {"host", "dsh"}, {"session_id", "session-smoke-peer"},
+            {"label", "界面夹具"}, {"latest", true}, {"task_ids", QJsonArray{"smoke-peer-task"}}});
+        auto repeated = nodes.last().toObject(); repeated.insert("id", "attempt:smoke-peer-repeat"); nodes.append(repeated);
+        const QString peerSession = "session:controller:smoke-peer:dsh:session-smoke-peer";
+        tasks.append(peerTask); projection.insert("agents", nodes); projection.insert("tasks", tasks); synthetic.insert("workbench", projection);
+        depth(1); setState(synthetic); settle();
+        incomingPresets = !agentRows.value(peerSession)->isExpanded() && groupCards.contains(peerSession) && cards.isEmpty();
+        setState(snapshot); depth(2); setState(synthetic); settle();
+        incomingPresets &= !agentRows.value("controller:smoke-peer")->isExpanded() && groupCards.contains("controller:smoke-peer") && cards.isEmpty();
+        depth(0);
+        result.insert("same_session_attempts_grouped", agentRows.value(peerSession)->childCount() == 1
+            && agentRows.value("controller:smoke-peer")->childCount() == 1);
+        result.insert("same_name_controllers_distinguished", agentRows.value(controller)->text(0).section('\n', 0, 0)
+            != agentRows.value("controller:smoke-peer")->text(0).section('\n', 0, 0));
+        doubleClickFold(controller); resetScope(); settle(); independent = cards.contains("smoke-peer-task") && groupCards.contains(controller);
+        doubleClickFold(peerSession); resetScope(); settle(); independent &= !cards.contains("smoke-peer-task") && groupCards.contains(peerSession) && groupCards.contains(controller);
+        doubleClickFold(controller); resetScope(); settle(); independent &= !groupCards.contains(controller) && groupCards.contains(peerSession);
+        result.insert("multi_controller_scenario", "synthetic view only; ledger unchanged");
+    } else result.insert("multi_controller_scenario", "not applicable to empty or unassigned-only input");
+    collapsedNodes = savedFold; directTasksVisible = savedDirect; scopeId = savedScope; selectedId = original;
+    { QSignalBlocker blocker(treeDepth); treeDepth->setCurrentIndex(savedDepth); }
+    setState(snapshot); renderAgents(); renderCards(); renderSelection(); settle();
+    bool sessionHierarchy = true;
+    for (auto *row : agentRows) {
+        const auto kind = row->data(0, Qt::UserRole + 3).toString();
+        if (kind == "worker") sessionHierarchy &= row->parent() && row->parent()->data(0, Qt::UserRole + 3) == "controller";
+        if (kind == "task") for (int i = 0; i < row->childCount(); ++i) sessionHierarchy = false;
+        sessionHierarchy &= kind != "native_parent";
+    }
+    result.insert("session_hierarchy_has_no_attempt_level", sessionHierarchy);
+    result.insert("single_click_filters_without_folding", singleClickFilters);
+    result.insert("double_click_toggles_once", doubleClickOnce);
+    result.insert("worker_tasks_fold", workerFold); result.insert("controller_group_fold", rootFold);
+    result.insert("fold_retained_on_refresh", refreshRetains); result.insert("nested_fold_retained", nestedRetains);
+    result.insert("keyboard_expand", keyboard); result.insert("agents_only_view", agentsOnly); result.insert("controllers_only_view", controllersOnly);
+    result.insert("expand_restores_tasks_and_selection", restored); result.insert("multiple_controllers_independent", independent);
+    result.insert("summary_card_expands_tasks", summaryExpand); result.insert("unassigned_tasks_can_expand", unassignedExpand);
+    result.insert("new_agents_follow_selected_depth", incomingPresets);
+    return result;
 }

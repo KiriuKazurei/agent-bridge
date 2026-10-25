@@ -13,7 +13,7 @@ from pathlib import Path
 import shutil
 
 EXECUTORS = ("dsh", "pi", "workbuddy", "intercom")
-REVIEWERS = ("codex", "dsh", "pi", "workbuddy", "acp")
+REVIEWERS = ("codex", "cursor", "dsh", "pi", "workbuddy", "acp")
 
 
 def ref_prefix(ref: str) -> str:

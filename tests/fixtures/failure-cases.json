@@ -1,0 +1,18 @@
+[
+  {"message":"403 invalid_request_error request illegal upstream_code=11140","expected":"upstream_request_rejected"},
+  {"message":"403 {\\\"type\\\":\\\"invalid_request_error\\\",\\\"message\\\":\\\"request illegal\\\",\\\"upstream_code\\\":11140}","expected":"upstream_request_rejected"},
+  {"message":"403 invalid_request_error request illegal upstream_code=111400","expected":"upstream_denied"},
+  {"message":"403 invalid_request_error request illegal upstream_code=11141","expected":"upstream_denied"},
+  {"message":"403 forbidden","expected":"upstream_denied"},
+  {"message":"LlmError: 403: invalid_request_error request illegal upstream_code=11140 request_id=503-429","expected":"upstream_request_rejected"},
+  {"message":"403 forbidden {\"contextWindow\":150300,\"trace_id\":142900}","expected":"upstream_denied"},
+  {"message":"503 qoder_model_busy {\"nested\":403,\"retryAfterSeconds\":30}","expected":"model_busy"},
+  {"message":"429 rate_limit","expected":"rate_limited"},
+  {"message":"LlmError: 503: service unavailable","expected":"transport"},
+  {"message":"provider does not support reasoning effort high","expected":"configuration"},
+  {"message":"tool process exited 1","expected":"executor"},
+  {"message":"LlmError: 429: {\"type\":\"rate_limit_exceeded\",\"reset_at\":1792853776000}","expected":"rate_limited","now":1792840181,"retry_at":1792853776,"retry_after":13595},
+  {"message":"429 rate_limit reset_at=1792853776","expected":"rate_limited","now":1792840181,"retry_at":1792853776,"retry_after":13595},
+  {"message":"429 rate_limit reset_at=1792840000000","expected":"rate_limited","now":1792840181,"retry_after":30},
+  {"message":"LlmError: pi-ai provider \"agent2\" has no configured model \"deepseek-v4.1-flash-sg\"","expected":"configuration"}
+]

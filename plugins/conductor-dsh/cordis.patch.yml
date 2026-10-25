@@ -1,6 +1,31 @@
+# conductor-dsh activation. The user's profile patch layer overrides any field
+# here, so project paths and controller sessions survive a reinstall.
+#
+# Defaults are deliberately conservative for an existing installation:
+#   mode: executor      - no controller MCP is mounted unless it is configured
+#   approval.mode       - native-ui keeps today's DSH behaviour until the user
+#                         explicitly enables the bridge
+#   mcp.enabled: false  - an executor installation starts no extra MCP process
 - insert:
     - id: conductor-dsh
       name: conductor-dsh
       config:
-        project: ''
+        schemaVersion: 1
+        enabled: true
+        mode: executor
+        autoDiscover: false
+        projects: []
         maxActive: 4
+        runtime:
+          autoStartOwnedControlService: false
+        catalog:
+          refreshIntervalSeconds: 300
+          allowProviderNetwork: false
+        approval:
+          mode: native-ui
+          maxWaitSeconds: 900
+        mcp:
+          enabled: false
+          serverName: conductor
+          transport: stdio
+          controllerSessionIds: []

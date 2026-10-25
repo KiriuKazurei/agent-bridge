@@ -1,0 +1,3 @@
+interface:
+  display_name: "Conductor 子 Agent"
+  short_description: "接收 Conductor 任务，按边界执行并向父 Agent 提交标准交付"

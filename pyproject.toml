@@ -29,4 +29,4 @@ build-backend = "setuptools.build_meta"
 include = ["conductor*"]
 
 [tool.setuptools.package-data]
-conductor = ["schemas/*.json", "web/*.html"]
+conductor = ["schemas/*.json", "web/*.html", "validation/*.ps1"]

@@ -1,6 +1,7 @@
 import json
 import os
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -64,7 +65,32 @@ def test_registry_pi_workbuddy_and_blocked_delivery(project):
     status = gateway.status("tb")["tasks"][0]
     assert status["status"] == "blocked"
     assert status["blocked_reason"] == "delivery_unparseable"
+    assert status["herdr_status"] == "idle"
+    assert status["runtime"]["delivery_error"]["raw_preserved"]
+    with pytest.raises(ConductorError) as error:
+        gateway.delivery_get("tb")
+    assert error.value.code == "delivery_unparseable"
     assert any(call[3] == "workbuddy" for call in buddy.calls if call[0] == "ensure")
+
+
+@pytest.mark.parametrize("fault", [None, "null_exit", "extra_note", "wrong_attempt"])
+def test_worker_preflight_uses_the_exported_delivery_schema(gateway, fault):
+    import subprocess
+    gateway.plan_apply("preflight-plan", "v1", **chain_plan())
+    dispatched = gateway.dispatch("preflight-run", "t1")
+    directory = Path(dispatched["workspace"]) / ".conductor/artifacts/t1-a1"
+    payload = ok_delivery()
+    if fault == "null_exit": payload["commands"][0]["exit_code"] = None
+    if fault == "extra_note": payload["commands"][0]["note"] = "unsupported extra field"
+    if fault == "wrong_attempt": payload["attempt_id"] = "t1-a9"
+    draft = directory / "delivery.draft.json"
+    draft.write_text(json.dumps(payload), encoding="utf-8")
+    original = draft.read_bytes()
+    result = subprocess.run([r"C:\Program Files\PowerShell\7\pwsh.exe", "-File", str(directory / "validate-delivery.ps1"), "-Path", str(draft)],
+        capture_output=True, text=True, encoding="utf-8", timeout=20)
+    assert (result.returncode == 0) == (fault is None), result.stdout + result.stderr
+    assert draft.read_bytes() == original
+    assert json.loads((directory / "delivery.schema.json").read_text(encoding="utf-8")) == load_schema("delivery.json")
 
 
 def test_intercom_and_acp_reviewer(tmp_path):
@@ -151,10 +177,55 @@ def test_desktop_mailbox_preserves_native_parent_and_exact_model(project):
     request = json.loads((adapter.root / "t-a1.request.json").read_text(encoding="utf-8"))
     assert request["parent_session_id"] == "native-parent"
     assert request["model"] == "chosen-model"
+    assert request["execution_options"] == {"reasoning_effort": None}
     adapter.cancel(handle)
     assert (adapter.root / "t-a1.cancel").is_file()
     with pytest.raises((ConductorError, FileExistsError)):
         adapter.dispatch_attempt(handle, "same attempt must not be repeated")
+
+
+def test_native_busy_metadata_and_scoped_preflight(project):
+    import time
+    from conductor.adapters.dsh_desktop import DshDesktopAdapter
+    from conductor.config import ConductorConfig
+    from conductor.adapters.base import WorkerHandle
+    config = ConductorConfig(dsh_session_id="parent", dsh_provider="p", dsh_model="busy")
+    adapter = DshDesktopAdapter(project, config)
+    adapter.root.mkdir(parents=True)
+    (adapter.root / "presence.json").write_text(json.dumps({"updated_at": time.time(), "sessions": [{"session_id": "parent"}],
+        "cooldowns": [{"provider": "p", "model": "busy", "retry_at": time.time()+30}]}), encoding="utf-8")
+    with pytest.raises(ConductorError) as caught:
+        adapter.preflight()
+    assert caught.value.code == "model_cooling_down"
+    config.dsh_model = "available"
+    adapter.preflight()
+    config.dsh_provider = "other-provider"; config.dsh_model = "busy"
+    adapter.preflight()
+    handle = WorkerHandle("legacy-a1", "dsh", "", str(project), "dsh")
+    (adapter.root / "legacy-a1.state.json").write_text(json.dumps({"attempt_id": "legacy-a1", "status": "failed",
+        "error": '503 qoder_model_busy {"retryAfterSeconds":30,"nested":403}', "updated_at": time.time()}), encoding="utf-8")
+    details = adapter.details(handle)
+    assert details["failure_class"] == "model_busy" and details["retry_after"] == 30 and details["drained"]
+    state = {"attempt_id": "legacy-a1", "status": "working", "native_tool_calls": 2, "native_tool_results": 1,
+        "native_progress": {"last_event_at": time.time(), "pending_tools": 1,
+            "current_tool": {"tool_name": "pwsh", "started_at": time.time()-70, "elapsed_seconds": 70,
+                "timeout_seconds": 60, "overdue": True}}, "updated_at": time.time()}
+    (adapter.root / "legacy-a1.state.json").write_text(json.dumps(state), encoding="utf-8")
+    assert adapter.poll(handle) == "working"
+    details = adapter.details(handle)
+    assert details["native_tool_calls"] == 2 and details["native_tool_results"] == 1
+    assert details["native_progress"] == state["native_progress"]
+
+
+@pytest.mark.parametrize("case", json.loads((Path(__file__).parent / "fixtures/failure-cases.json").read_text(encoding="utf-8")))
+def test_request_rejection_classification_requires_specific_evidence(case):
+    from conductor.failures import classify_failure, INFRA_FAILURES
+    result = classify_failure(case["message"], **({"now": case["now"]} if "now" in case else {}))
+    assert result["failure_class"] == case["expected"]
+    for key in ("retry_at", "retry_after"):
+        if key in case:
+            assert result[key] == case[key]
+    assert 'upstream_request_rejected' not in INFRA_FAILURES
 
 
 def test_desktop_plugin_lifecycle_in_mock_native_host(tmp_path):

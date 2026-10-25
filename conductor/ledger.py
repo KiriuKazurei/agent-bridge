@@ -7,6 +7,7 @@ import sqlite3
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 
 from conductor.errors import ConductorError
@@ -140,6 +141,26 @@ CREATE TABLE IF NOT EXISTS runtime_mirrors (
 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
 CREATE INDEX IF NOT EXISTS idx_edges_to ON task_edges(to_task);
 CREATE INDEX IF NOT EXISTS idx_attempts_task ON attempts(task_id, seq);
+CREATE TABLE IF NOT EXISTS retry_authorizations (
+  authorization_id TEXT PRIMARY KEY, task_id TEXT NOT NULL, brain_id TEXT NOT NULL,
+  additional_attempts INTEGER NOT NULL, user_reply TEXT NOT NULL, created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS rework_authorizations (
+  authorization_id TEXT PRIMARY KEY, task_id TEXT NOT NULL, brain_id TEXT NOT NULL,
+  additional_attempts INTEGER NOT NULL, user_reply TEXT NOT NULL, created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS failure_assessments (
+  assessment_id TEXT PRIMARY KEY, task_id TEXT NOT NULL, attempt_id TEXT NOT NULL,
+  brain_id TEXT NOT NULL, assessment_json TEXT NOT NULL, created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS dependency_changes (
+  change_id TEXT PRIMARY KEY, task_id TEXT NOT NULL, brain_id TEXT NOT NULL,
+  change_json TEXT NOT NULL, created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS resume_records (
+  resume_id TEXT PRIMARY KEY, task_id TEXT NOT NULL, brain_id TEXT NOT NULL,
+  record_json TEXT NOT NULL, created_at TEXT NOT NULL
+);
 """
 
 
@@ -194,6 +215,10 @@ class Ledger:
             columns = {row[1] for row in self._conn.execute(f"PRAGMA table_info({table})")}
             if column not in columns:
                 self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} TEXT NOT NULL DEFAULT '{{}}'")
+        for column in ("infra_retry_count", "infra_retry_limit"):
+            if column not in {row[1] for row in self._conn.execute("PRAGMA table_info(tasks)")}:
+                # Existing tasks receive no additional execution authorization.
+                self._conn.execute(f"ALTER TABLE tasks ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0")
         now = utcnow()
         from conductor.context import project_id_for
 
@@ -521,6 +546,7 @@ class Ledger:
         tasks: list[dict],
         edges: list[dict],
         rework_limit: int,
+        infra_retry_limit: int = 2,
     ) -> dict:
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
@@ -528,7 +554,10 @@ class Ledger:
                 for requirement in _order_requirements(requirements):
                     self._upsert_requirement_unlocked(requirement)
                 for task in tasks:
+                    new = self.get_task(task["task_id"]) is None
                     self._upsert_task_unlocked(task, owner_brain_id, plan_revision, rework_limit)
+                    if new:
+                        self._conn.execute("UPDATE tasks SET infra_retry_limit=? WHERE task_id=?", (infra_retry_limit, task["task_id"]))
                 for task in tasks:
                     self._replace_links_unlocked(task)
                 for edge in edges:
@@ -593,7 +622,7 @@ class Ledger:
         current_sig = self._task_signature(current)
         if current_sig != signature:
             if current["status"] not in {"pending", "ready"}:
-                raise ConductorError("plan_drift", f"任务 {task['task_id']} 已离开 pending，不能修改范围")
+                raise ConductorError("plan_drift", f"任务 {task['task_id']} 已离开 pending/ready，业务范围和验收标准已冻结；执行选项请使用配置接口")
             self._conn.execute(
                 """
                 UPDATE tasks
@@ -672,6 +701,51 @@ class Ledger:
             (edge_id, self.project_id, edge["from_task"], edge["to_task"], edge["edge_type"]),
         )
 
+    def update_dependencies(self, task_id: str, expected_blockers: list[str], blockers: list[str],
+                            brain_id: str, reason: str, precondition) -> dict:
+        """Replace one unstarted task's hard dependencies, retaining an append-only audit."""
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            task = self.get_task(task_id)
+            if not task:
+                raise ConductorError("not_found", f"任务不存在: {task_id}")
+            if task["status"] not in {"pending", "ready"} or task["dispatch_claim"] or self.latest_attempt(task_id):
+                raise ConductorError("dependency_frozen", "只能调整从未派发且未占位的 pending/ready 任务依赖；保留已有尝试")
+            current = sorted(edge["from_task"] for edge in self._edges_unlocked()
+                             if edge["to_task"] == task_id and edge["edge_type"] == "blocks")
+            if current != expected_blockers:
+                raise ConductorError("dependency_conflict", "依赖已变化；重新读取 graph 后使用新的 request_id，不覆盖其他主控更新")
+            precondition(current)
+            for source in blockers:
+                if source == task_id:
+                    raise ConductorError("invalid_args", "依赖不能指向自身")
+                upstream = self.get_task(source)
+                if not upstream:
+                    raise ConductorError("not_found", f"任务不存在: {source}")
+                if upstream["status"] in {"cancelled", "cancelling"} and source not in current:
+                    raise ConductorError("dependency_cancelled", "不能新增已取消或取消中的前置任务")
+            self._conn.execute("DELETE FROM task_edges WHERE project_id=? AND to_task=? AND edge_type='blocks'",
+                               (self.project_id, task_id))
+            for source in blockers:
+                self._conn.execute("INSERT INTO task_edges VALUES (?, ?, ?, ?, 'blocks')",
+                    (f"e-{source}-{task_id}-blocks", self.project_id, source, task_id))
+            cycle = find_cycle([row["task_id"] for row in self._tasks_unlocked()],
+                               [(edge["from_task"], edge["to_task"]) for edge in self._edges_unlocked()])
+            if cycle:
+                raise ConductorError("cycle_detected", "任务依赖形成环: " + " -> ".join(cycle))
+            self._promote_ready_unlocked()
+            change = {"change_id": uuid.uuid4().hex, "task_id": task_id, "brain_id": brain_id,
+                      "before": current, "after": blockers, "reason": reason, "created_at": utcnow(),
+                      "status": self.get_task(task_id)["status"]}
+            self._conn.execute("INSERT INTO dependency_changes VALUES (?, ?, ?, ?, ?)",
+                (change["change_id"], task_id, brain_id, dumps(change), change["created_at"]))
+            return change
+
+    def dependency_changes(self) -> list[dict]:
+        with self._lock:
+            return [json.loads(row[0]) for row in self._conn.execute(
+                "SELECT change_json FROM dependency_changes ORDER BY rowid")]
+
     def promote_ready(self) -> list[str]:
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
@@ -716,10 +790,18 @@ class Ledger:
                 promoted.append(task["task_id"])
         return promoted
 
-    def try_claim(self, task_id: str, token: str, single_worker: bool, max_workers: int = 4, *, executor_ref: str = "", request_id: str = "") -> None:
+    @contextmanager
+    def configuration_guard(self):
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            yield
+
+    def try_claim(self, task_id: str, token: str, single_worker: bool, max_workers: int = 4, *, executor_ref: str = "", request_id: str = "", precondition=None) -> None:
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
+                if precondition:
+                    precondition()
                 row = self._conn.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
                 if row is None or row["project_id"] != self.project_id:
                     raise ConductorError("not_found", f"任务不存在: {task_id}")
@@ -770,6 +852,157 @@ class Ledger:
                 (task_id,),
             ).fetchone()
         return int(row["seq"]) + 1
+
+    def authorize_retry(self, task_id: str, brain_id: str, additional: int, user_reply: str) -> dict:
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            self._conn.execute("UPDATE tasks SET infra_retry_limit=infra_retry_limit+?, updated_at=? WHERE task_id=?",
+                               (additional, utcnow(), task_id))
+            self._conn.execute("INSERT INTO retry_authorizations VALUES (?, ?, ?, ?, ?, ?)",
+                               (uuid.uuid4().hex, task_id, brain_id, additional, user_reply, utcnow()))
+        task = self.get_task(task_id)
+        return {key: task[key] for key in ("task_id", "infra_retry_count", "infra_retry_limit")}
+
+    def retry_authorizations(self, task_id: str) -> list[dict]:
+        with self._lock:
+            return [dict(row) for row in self._conn.execute("SELECT * FROM retry_authorizations WHERE task_id=? ORDER BY created_at", (task_id,))]
+
+    def authorize_rework(self, task_id: str, brain_id: str, additional: int, user_reply: str, precondition) -> dict:
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            precondition()
+            self._conn.execute("UPDATE tasks SET rework_limit=rework_limit+?, updated_at=? WHERE task_id=?",
+                               (additional, utcnow(), task_id))
+            authorization_id = uuid.uuid4().hex
+            self._conn.execute("INSERT INTO rework_authorizations VALUES (?, ?, ?, ?, ?, ?)",
+                               (authorization_id, task_id, brain_id, additional, user_reply, utcnow()))
+            task = self.get_task(task_id)
+            return {"authorization_id": authorization_id, **{key: task[key] for key in ("task_id", "rework_count", "rework_limit")}}
+
+    def rework_authorizations(self, task_id: str) -> list[dict]:
+        with self._lock:
+            return [dict(row) for row in self._conn.execute("SELECT * FROM rework_authorizations WHERE task_id=? ORDER BY created_at", (task_id,))]
+
+    def append_failure_assessment(self, task_id: str, attempt_id: str, brain_id: str, assessment: dict, precondition) -> dict:
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            precondition()
+            task = self.get_task(task_id)
+            latest = self.latest_attempt(task_id)
+            if task["status"] != "failed" or not latest or latest["attempt_id"] != attempt_id:
+                raise ConductorError("assessment_state", "任务或尝试已变化，不能重评估历史执行")
+            result = {**assessment, "assessment_id": uuid.uuid4().hex, "task_id": task_id,
+                      "attempt_id": attempt_id, "brain_id": brain_id, "created_at": utcnow()}
+            self._conn.execute("INSERT INTO failure_assessments VALUES (?, ?, ?, ?, ?, ?)",
+                (result["assessment_id"], task_id, attempt_id, brain_id, dumps(result), result["created_at"]))
+            return result
+
+    def latest_failure_assessment(self, attempt_id: str) -> dict | None:
+        with self._lock:
+            row = self._conn.execute("SELECT assessment_json FROM failure_assessments WHERE attempt_id=? ORDER BY rowid DESC LIMIT 1", (attempt_id,)).fetchone()
+            return json.loads(row[0]) if row else None
+
+    def enqueue_rework(self, task_id: str, expected_attempt: str, request_id: str, runtime: dict, precondition) -> dict:
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            task, old = self.get_task(task_id), self.latest_attempt(task_id)
+            if task["status"] not in {"rework", "failed", "blocked"} or not old or old["attempt_id"] != expected_attempt:
+                raise ConductorError("review_state", "任务或尝试已变化，不能重复创建整改")
+            precondition()
+            if task["rework_count"] >= task["rework_limit"]:
+                raise ConductorError("rework_limit", "已达到整改次数上限")
+            seq, now = old["seq"] + 1, utcnow()
+            attempt_id = f"{task_id}-a{seq}"
+            self._conn.execute("UPDATE attempts SET runtime_json=?,status=?,updated_at=? WHERE attempt_id=?",
+                (dumps(runtime), "failed" if task["status"] == "blocked" else old["status"], now, expected_attempt))
+            self._conn.execute("INSERT INTO attempts(attempt_id,task_id,seq,request_id,executor_ref,prompt_snapshot,status,created_at,updated_at) VALUES (?,?,?,?,?,'','queued',?,?)",
+                (attempt_id, task_id, seq, request_id, task["executor"], now, now))
+            self._conn.execute("UPDATE tasks SET status='ready',rework_count=rework_count+1,dispatch_claim=NULL,blocked_reason=NULL,updated_at=? WHERE task_id=?", (now, task_id))
+            return {"task_id": task_id, "attempt_id": attempt_id, "status": "ready", "rework_count": task["rework_count"]+1}
+
+    def enqueue_infra_retry(self, task_id: str, expected_attempt: str, request_id: str, *, precondition=None) -> dict:
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            if precondition:
+                precondition()
+            task = self.get_task(task_id)
+            old = self.latest_attempt(task_id)
+            if task["status"] != "failed" or not old or old["attempt_id"] != expected_attempt:
+                raise ConductorError("retry_state", "任务或尝试已变化，不能重复创建基础设施重试")
+            if task["infra_retry_count"] >= task["infra_retry_limit"]:
+                raise ConductorError("infra_retry_limit", "基础设施重试额度已用完；需要用户明确追加授权，不可复用整改额度")
+            seq = old["seq"] + 1
+            attempt_id = f"{task_id}-a{seq}"
+            now = utcnow()
+            self._conn.execute("INSERT INTO attempts(attempt_id,task_id,seq,request_id,executor_ref,prompt_snapshot,status,created_at,updated_at) VALUES (?,?,?,?,?,'','queued',?,?)",
+                (attempt_id, task_id, seq, request_id, task["executor"], now, now))
+            self._conn.execute("UPDATE tasks SET status='ready',infra_retry_count=infra_retry_count+1,dispatch_claim=NULL,blocked_reason=NULL,updated_at=? WHERE task_id=?", (now, task_id))
+            return {"task_id": task_id, "attempt_id": attempt_id, "status": "ready", "infra_retry_count": task["infra_retry_count"]+1,
+                    "infra_retry_limit": task["infra_retry_limit"], "rework_count": task["rework_count"]}
+
+    def request_cancel(self, task_id: str, precondition) -> dict:
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            task = self.get_task(task_id)
+            precondition(task)
+            if task["status"] == "accepted":
+                raise ConductorError("illegal_transition", "已验收任务不能取消")
+            if task["status"] in {"cancelled", "cancelling"}:
+                return task
+            target = "cancelling" if task["status"] in {"dispatched", "running", "blocked"} else "cancelled"
+            transition(task["status"], target)
+            now = utcnow()
+            self._conn.execute("UPDATE tasks SET status=?,updated_at=? WHERE task_id=?", (target, now, task_id))
+            attempt = self.latest_attempt(task_id)
+            if target == "cancelled" and attempt and attempt["status"] == "queued":
+                runtime = json.loads(attempt["runtime_json"] or "{}")
+                runtime.update(dispatch_state="not_delivered", cancelled_before_dispatch=True, drained=True,
+                    native_tool_calls=0, pending_approval_ids=[], pending_approvals=[])
+                self._conn.execute("UPDATE attempts SET status='cancelled',runtime_json=?,updated_at=? WHERE attempt_id=?",
+                    (dumps(runtime), now, attempt["attempt_id"]))
+            return self.get_task(task_id)
+
+    def enqueue_resume(self, task_id: str, expected_attempt: str | None, request_id: str, record: dict, *, precondition=None) -> dict:
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            if precondition:
+                precondition()
+            task = self.get_task(task_id)
+            old = self.latest_attempt(task_id)
+            if not task or task["status"] != "cancelled":
+                raise ConductorError("resume_state", "任务已不再是取消状态，不能重复恢复")
+            if expected_attempt:
+                if not old or old["attempt_id"] != expected_attempt:
+                    raise ConductorError("resume_state", "原尝试已变化，不能按该 attempt 恢复")
+            elif old:
+                raise ConductorError("resume_state", "已有尝试时必须提供 expected_attempt_id")
+            now = utcnow()
+            attempt_id = None
+            if old:
+                seq = old["seq"] + 1
+                attempt_id = f"{task_id}-a{seq}"
+                self._conn.execute("INSERT INTO attempts(attempt_id,task_id,seq,request_id,executor_ref,prompt_snapshot,status,created_at,updated_at) VALUES (?,?,?,?,?,'','queued',?,?)",
+                    (attempt_id, task_id, seq, request_id, task["executor"], now, now))
+                runtime = {"dispatch_state": "not_delivered", "frozen_execution_options": record["frozen_execution_options"],
+                           "resumed_from": old["attempt_id"]}
+                self._conn.execute("UPDATE attempts SET runtime_json=? WHERE attempt_id=?", (dumps(runtime), attempt_id))
+            transition(task["status"], "ready")
+            self._conn.execute("UPDATE tasks SET status='ready', dispatch_claim=NULL, blocked_reason=NULL, updated_at=? WHERE task_id=?", (now, task_id))
+            self._promote_ready_unlocked()
+            saved = self.get_task(task_id)
+            resume_id = uuid.uuid4().hex
+            stored = {**record, "resume_id": resume_id, "task_id": task_id, "from_attempt_id": old["attempt_id"] if old else None,
+                      "to_attempt_id": attempt_id, "status": saved["status"],
+                      "infra_retry_count": saved["infra_retry_count"], "infra_retry_limit": saved["infra_retry_limit"],
+                      "rework_count": saved["rework_count"], "rework_limit": saved["rework_limit"]}
+            self._conn.execute("INSERT INTO resume_records VALUES (?, ?, ?, ?, ?)",
+                               (resume_id, task_id, record["brain_id"], dumps(stored), now))
+            return stored
+
+    def resume_records(self, task_id: str) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute("SELECT record_json FROM resume_records WHERE task_id=? ORDER BY created_at", (task_id,)).fetchall()
+        return [json.loads(row[0]) for row in rows]
 
     def latest_attempt(self, task_id: str) -> dict | None:
         with self._lock:
@@ -1027,7 +1260,7 @@ class Ledger:
             review = self.get_review(review_id)
             if not review or review["status"] != "pending":
                 raise ConductorError("review_state", "没有待提交的验收记录")
-            target = "accepted" if status == "passed" else "rework"
+            target = {"passed": "accepted", "failed": "rework", "stale": "completed"}[status]
             changed = self._conn.execute("UPDATE tasks SET status=?, blocked_reason=NULL, updated_at=? WHERE task_id=? AND status='in_review'", (target, utcnow(), review["task_id"]))
             if changed.rowcount != 1:
                 raise ConductorError("review_state", "任务状态已变化")

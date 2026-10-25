@@ -6,17 +6,51 @@ import argparse
 import json
 import sys
 import traceback
+from pathlib import Path
 
-from conductor.context import BrainContext
+from conductor.context import PARENT_HOSTS, BrainContext
 from conductor.errors import ConductorError
 from conductor.gateway import build_gateway
 from conductor.models import load_schema, validate_schema
+from conductor.runtime import RUNTIME_TOOLS, RUNTIME_NAMES
 
 PROTOCOL = "2024-11-05"
 
-TOOLS = [
-    ("conductor_connect", "绑定当前主控。不返回能力令牌。", {}, []),
+TOOLS = [*RUNTIME_TOOLS,
+    ("conductor_connect", "全局入口首次调用必须提供当前项目绝对路径 project_path 和真实父聊天 session_id。host 省略时为 codex；Cursor 主控传 host=cursor。绑定后不可切换项目、host 或会话。固定项目入口可用空参数。Cursor 聊天 ID 与 DSH 父会话 ID 不是同一个身份。", {
+        "project_path": {"type": "string"}, "session_id": {"type": "string"},
+        "owner": {"type": "string"}, "host": {"type": "string", "enum": ["codex", "cursor", "dsh", "pi", "workbuddy"]}}, []),
     ("conductor_describe", "返回能力、策略、执行器和已注册主控。", {}, []),
+    ("conductor_dsh_configure", "保存当前项目的 DSH 原生父会话和明确选定的 provider/model；不派发任务，不修改其他项目。", {
+        "session_id": {"type": "string", "minLength": 1},
+        "provider": {"type": "string", "minLength": 1},
+        "model": {"type": "string", "minLength": 1},
+        "reasoning_effort": {"type": ["string", "null"]}}, ["session_id", "provider", "model"]),
+    ("conductor_config_reload", "无活动/审批/未知执行时刷新磁盘配置；保留当前主控身份，返回生效和磁盘 revision。", {}, []),
+    ("conductor_configure", "显式设置未来执行策略并安全刷新；不修改已有任务预算，不启动任务。", {
+        "workspace_mode": {"type": "string", "enum": ["worktree", "shared"]},
+        "single_active_worker": {"type": "boolean"}, "max_active_workers": {"type": "integer", "minimum": 1, "maximum": 32},
+        "infra_retry_limit": {"type": "integer", "minimum": 0, "maximum": 20}}, []),
+    ("conductor_retry", "为已排空的基础设施失败准备一次有界重试；遵守退避、独立预算和任务所有权，不自动派发，不消耗代码整改次数。", {
+        "request_id": {"type": "string"}, "task_id": {"type": "string"},
+        "expected_attempt_id": {"type": "string"}}, ["request_id", "task_id", "expected_attempt_id"]),
+    ("conductor_failure_reassess", "对当前已排空、零工具调用且无审批的失败保存可审计重评估；保留原始状态/分类，绑定当前证据和配置。不创建尝试、不派发、不增加预算，普通 403 不直接放行。", {
+        "request_id": {"type": "string"}, "task_id": {"type": "string"}, "expected_attempt_id": {"type": "string"},
+        "reason": {"type": "string", "minLength": 1}}, ["request_id", "task_id", "expected_attempt_id", "reason"]),
+    ("conductor_resume", "把已明确取消且排空、无待审批的任务准备为新的 ready 尝试。保留旧尝试和两类预算，不自动派发，不把取消伪装成失败或零工具调用。必须记录用户明确授权原文；共享或单写入时拒绝其他活跃执行。", {
+        "request_id": {"type": "string"}, "task_id": {"type": "string"},
+        "expected_attempt_id": {"type": ["string", "null"]},
+        "reason": {"type": "string", "minLength": 1, "maxLength": 8192},
+        "user_reply": {"type": "string", "minLength": 1, "maxLength": 8192}},
+        ["request_id", "task_id", "reason", "user_reply"]),
+    ("conductor_retry_authorize", "仅在用户明确追加基础设施重试预算后调用，记录本次授权原文；禁止根据普通修复授权自行追加，不启动模型。", {
+        "request_id": {"type": "string"}, "task_id": {"type": "string"},
+        "additional_attempts": {"type": "integer", "minimum": 1, "maximum": 10},
+        "user_reply": {"type": "string", "minLength": 1}}, ["request_id", "task_id", "additional_attempts", "user_reply"]),
+    ("conductor_rework_authorize", "仅在用户明确授权更多质量整改或持续重试后，记录原文为当前任务追加1-10次额度。保留已有次数、基础设施额度和尝试，不自动执行。", {
+        "request_id": {"type": "string"}, "task_id": {"type": "string"},
+        "additional_attempts": {"type": "integer", "minimum": 1, "maximum": 10},
+        "user_reply": {"type": "string", "minLength": 1}}, ["request_id", "task_id", "additional_attempts", "user_reply"]),
     (
         "conductor_requirement_list",
         "列出需求，以及是否可以标为 done。",
@@ -60,6 +94,12 @@ TOOLS = [
         ["request_id", "plan_revision", "requirements", "tasks", "edges"],
     ),
     ("conductor_graph_get", "导出 DAG、就绪队列和拓扑序。", {}, []),
+    ("conductor_dependencies_update", "显式替换一个从未派发任务的全部硬依赖；expected_blockers 必须匹配现有集合，空 blockers 表示明确撤销。保留软边与取消历史，验证所有权、排空及无环并记审计；不复活旧任务、不创建尝试或增加预算。", {
+        "request_id": {"type": "string"}, "task_id": {"type": "string"},
+        "expected_blockers": {"type": "array", "items": {"type": "string"}, "maxItems": 1024},
+        "blockers": {"type": "array", "items": {"type": "string"}, "maxItems": 1024},
+        "reason": {"type": "string", "minLength": 1, "maxLength": 8192}},
+        ["request_id", "task_id", "expected_blockers", "blockers", "reason"]),
     (
         "conductor_dispatch",
         "把就绪任务派给执行器。立即返回，不等待模型做完。",
@@ -165,16 +205,25 @@ def tool_specs() -> list[dict]:
 
 
 class ConductorMcp:
-    def __init__(self, gateway):
+    def __init__(self, gateway=None):
         self.gateway = gateway
         self._handlers = {
             "conductor_connect": self._connect,
             "conductor_describe": self._describe,
+            "conductor_dsh_configure": self._dsh_configure,
+            "conductor_config_reload": lambda _: self.gateway.configure(),
+            "conductor_configure": lambda arguments: self.gateway.configure(arguments),
+            "conductor_retry": lambda arguments: self.gateway.retry(**arguments),
+            "conductor_resume": lambda arguments: self.gateway.resume(**arguments),
+            "conductor_failure_reassess": lambda arguments: self.gateway.failure_reassess(**arguments),
+            "conductor_retry_authorize": lambda arguments: self.gateway.retry_authorize(**arguments),
+            "conductor_rework_authorize": lambda arguments: self.gateway.rework_authorize(**arguments),
             "conductor_requirement_list": self._requirement_list,
             "conductor_requirement_upsert": self._requirement_upsert,
             "conductor_requirement_link_task": self._requirement_link,
             "conductor_plan_apply": self._plan_apply,
             "conductor_graph_get": self._graph,
+            "conductor_dependencies_update": lambda arguments: self.gateway.dependencies_update(**arguments),
             "conductor_dispatch": self._dispatch,
             "conductor_status": self._status,
             "conductor_delivery_get": self._delivery,
@@ -234,11 +283,15 @@ class ConductorMcp:
         return _rpc_error(msg_id, -32601, f"unknown method: {method}")
 
     def call(self, name: str, arguments: dict) -> dict:
+        if name in RUNTIME_NAMES:
+            return _tool_error(ConductorError("supervisor_required", "重启控制由 Conductor stdio supervisor 承载"))
         handler = self._handlers.get(name)
         if handler is None:
             return _tool_error(ConductorError("invalid_args", f"未知工具: {name}"))
         try:
             _check_arguments(name, arguments)
+            if self.gateway is None and name not in {"conductor_connect", "conductor_describe"}:
+                raise ConductorError("session_unbound", "先用 conductor_connect 绑定当前项目绝对路径和真实父聊天 session_id")
             payload = handler(arguments)
             return {
                 "content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}],
@@ -250,11 +303,41 @@ class ConductorMcp:
             traceback.print_exc(file=sys.stderr)
             return _tool_error(ConductorError("internal", str(exc)))
 
-    def _connect(self, _arguments):
+    def _connect(self, arguments):
+        if self.gateway is None:
+            project = arguments.get("project_path", "")
+            session = arguments.get("session_id", "").strip()
+            if not project or not Path(project).is_absolute() or not session:
+                raise ConductorError("session_unbound", "全局入口需要 project_path 绝对路径及当前真实父聊天 session_id")
+            host = arguments.get("host") or "codex"
+            if host not in PARENT_HOSTS:
+                raise ConductorError("invalid_args", f"未知 host: {host}")
+            context = BrainContext.create(project, host=host, owner=arguments.get("owner", session), session_id=session)
+            gateway = build_gateway(context)
+            result = gateway.connect()
+            self.gateway = gateway
+            return result
+        context = self.gateway.context
+        if (("project_path" in arguments and Path(arguments["project_path"]).resolve() != context.project_path)
+                or ("session_id" in arguments and arguments["session_id"] != context.session_id)
+                or ("owner" in arguments and arguments["owner"] != context.owner)
+                or ("host" in arguments and arguments["host"] != context.host)):
+            raise ConductorError("binding_mismatch", "本 MCP 进程已绑定其他项目或父聊天；不能切换身份")
         return self.gateway.connect()
 
     def _describe(self, _arguments):
+        if self.gateway is None:
+            return {"server": "conductor", "version": "0.2.0", "mode": "global", "connected": False,
+                    "brain": None, "next": "conductor_connect(project_path=当前项目绝对路径, session_id=当前真实父聊天 ID)；Cursor 传 host=cursor。省略 host 时为 codex。不要把 DSH 父会话 ID 当作父聊天 ID"}
         return self.gateway.describe()
+
+    def _dsh_configure(self, arguments):
+        values = {"dsh_session_id": arguments["session_id"], "dsh_provider": arguments["provider"], "dsh_model": arguments["model"]}
+        if "reasoning_effort" in arguments:
+            values["dsh_reasoning_effort"] = arguments["reasoning_effort"]
+        result = self.gateway.configure(values)
+        return {"project_path": str(self.gateway.context.project_path), **arguments,
+                "configuration": result["configuration"], "availability": self.gateway.registry.desktop.availability()}
 
     def _requirement_list(self, _arguments):
         return self.gateway.requirement_list()
@@ -405,15 +488,32 @@ def serve(gateway) -> None:
 
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="conductor-mcp")
-    parser.add_argument("--project", required=True)
+    parser.add_argument("--project")
     parser.add_argument("--host", default="codex")
-    parser.add_argument("--owner", required=True)
+    parser.add_argument("--owner")
     parser.add_argument("--role", default="brain")
     parser.add_argument("--session-binding", default="user_bound")
     parser.add_argument("--session-id", default=None)
     parser.add_argument("--access", default="write", choices=["write", "project_read_only"])
     parser.add_argument("--herdr-bin", default=None)
+    parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+    if args.project is None:
+        if (args.owner or args.session_id or args.herdr_bin or args.host != "codex"
+                or args.role != "brain" or args.session_binding != "user_bound" or args.access != "write"):
+            parser.error("固定身份参数需要 --project；全局模式由 conductor_connect 首次绑定")
+        if args.worker:
+            serve(None)
+        else:
+            from conductor.mcp_supervisor import serve_supervised
+            serve_supervised(sys.argv[1:] if argv is None else argv)
+        return
+    if not args.owner:
+        parser.error("--project 模式需要 --owner")
+    if not args.worker:
+        from conductor.mcp_supervisor import serve_supervised
+        serve_supervised(sys.argv[1:] if argv is None else argv)
+        return
     context = BrainContext.create(
         args.project,
         host=args.host,

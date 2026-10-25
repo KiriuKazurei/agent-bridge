@@ -128,3 +128,63 @@ def test_crash_before_prompt_is_reconciled_without_replay(gateway):
     gateway.ledger.try_claim("t1", "crashed-owner", True)
     assert gateway.reconcile("t1")["tasks"][0]["status"] == "failed"
     assert gateway.ledger.latest_attempt("t1")["status"] == "failed"
+
+
+def test_configuration_and_dispatch_serialize_across_gateway_connections(project, monkeypatch):
+    import conductor.gateway as module
+    from tests.conftest import make_gateway, make_backend
+    first = make_gateway(project)
+    second = make_gateway(project, make_backend())
+    first.plan_apply("race-plan", "v1", **chain_plan())
+    entered, release = threading.Event(), threading.Event()
+    original = module.patch_config
+    def delayed(path, values):
+        entered.set()
+        assert release.wait(5)
+        return original(path, values)
+    monkeypatch.setattr(module, "patch_config", delayed)
+    errors = []
+    def configure():
+        try: first.configure({"max_active_workers": 1})
+        except Exception as exc: errors.append(exc)
+    worker = threading.Thread(target=configure)
+    worker.start()
+    assert entered.wait(5)
+    def dispatch():
+        try: second.dispatch("race-dispatch", "t1")
+        except Exception as exc: errors.append(exc)
+    contender = threading.Thread(target=dispatch)
+    contender.start()
+    release.set()
+    worker.join(5); contender.join(5)
+    assert len(errors) == 1 and isinstance(errors[0], ConductorError) and errors[0].code == "config_stale"
+    assert first.ledger.latest_attempt("t1") is None
+
+
+def test_competing_rework_requests_create_one_attempt_and_spend_once(gateway, backend, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from tests.conftest import make_gateway
+    gateway.plan_apply("p", "v1", **chain_plan())
+    gateway.dispatch("d", "t1"); gateway.status("t1"); gateway.review_start("r", "t1")
+    gateway.review_submit("reject", "t1", "reject", [], [{"message": "repair"}])
+    other = make_gateway(gateway.context.project_path, backend)
+    barrier = threading.Barrier(2)
+    for client in (gateway, other):
+        def record(runtime, attempt):
+            barrier.wait(timeout=5)
+            return None
+        monkeypatch.setattr(client.workspaces, "record_result", record)
+    def rework(client):
+        try:
+            return client.rework("same-task-" + str(id(client)), "t1")
+        except ConductorError as exc:
+            assert exc.code == "review_state"
+            return None
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(rework, (gateway, other)))
+        assert sum(result is not None for result in results) == 1
+        assert len(gateway.ledger.list_attempts("t1")) == 2
+        assert gateway.ledger.get_task("t1")["rework_count"] == 1
+    finally:
+        other.ledger.close()

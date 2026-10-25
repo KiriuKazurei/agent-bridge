@@ -9,6 +9,8 @@ from pathlib import Path
 
 from conductor.errors import ConductorError
 
+PARENT_HOSTS = ("codex", "cursor", "dsh", "pi", "workbuddy")
+
 
 def project_id_for(path: Path) -> str:
     normalized = os.path.normcase(str(path.resolve()))
@@ -51,7 +53,7 @@ class BrainContext:
             raise ConductorError("role_invalid", "MVP 只接受 role=brain")
         if access not in {"write", "project_read_only"}:
             raise ConductorError("invalid_args", "access 只能是 write 或 project_read_only")
-        if host not in {"codex", "dsh", "pi", "workbuddy"}:
+        if host not in PARENT_HOSTS:
             raise ConductorError("invalid_args", f"未知 host: {host}")
         if not owner or "/" in owner or "\\" in owner:
             raise ConductorError("invalid_args", "owner 不能为空或包含路径分隔符")

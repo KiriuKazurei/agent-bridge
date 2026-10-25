@@ -16,6 +16,45 @@ from conductor.context import BrainContext
 from conductor.gateway import build_gateway
 from conductor.errors import ConductorError
 from conductor.workbench import build_workbench
+from conductor.mcp_reload import host_homes, reload_registered_mcp
+from conductor.runtime import request_project_restart
+
+
+def _process_running(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        import ctypes
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.OpenProcess.restype = ctypes.c_void_p
+        kernel.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+        handle = kernel.OpenProcess(0x100000, False, pid)  # SYNCHRONIZE; no mutation.
+        if not handle:
+            return ctypes.get_last_error() != 87  # Unknown/access denied is not proof of exit.
+        try:
+            return kernel.WaitForSingleObject(handle, 0) != 0
+        finally:
+            kernel.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _publish_desktop(ledger, descriptor, value):
+    # Reuse the ledger's cross-process transaction to serialize competing starts.
+    with ledger.configuration_guard():
+        if descriptor.exists():
+            previous = json.loads(descriptor.read_text(encoding="utf-8"))
+            if _process_running(previous["pid"]):
+                raise ConductorError("desktop_running", "该项目已有桌面服务，不能接管仍在运行的实例")
+            descriptor.replace(descriptor.with_name("approval-bridge.stale.json"))
+        with descriptor.open("x", encoding="utf-8") as stream:
+            json.dump(value, stream)
 
 
 def create_server(gateway, port: int = 0, token: str | None = None, *, desktop=False):
@@ -65,6 +104,7 @@ def create_server(gateway, port: int = 0, token: str | None = None, *, desktop=F
                         approval_items = gateway.approvals.list()
                         return self.send(200, {"graph": graph, "workbench": build_workbench(gateway, graph, approval_items), "capabilities": gateway.describe(),
                             "approvals": approval_items, "project": str(gateway.context.project_path),
+                            "service": {"pid": os.getpid()},
                             "dsh": {"parent_session_id": gateway.config.dsh_session_id,
                                     "provider": gateway.config.dsh_provider, "model": gateway.config.dsh_model}})
                     if parsed.path == "/api/task":
@@ -94,7 +134,7 @@ def create_server(gateway, port: int = 0, token: str | None = None, *, desktop=F
                 return self.send(403, {"error": "browser_mutation_rejected"})
             role = self.role(self.headers.get("Authorization", ""))
             route = urlparse(self.path).path
-            expected = "human" if route == "/api/approvals/decide" else "plugin"
+            expected = "human" if route in {"/api/approvals/decide", "/api/runtime/restart", "/api/runtime/reload"} else "plugin"
             if not desktop or role != expected:
                 return self.send(403, {"error": "approval_scope_rejected"})
             try:
@@ -105,7 +145,15 @@ def create_server(gateway, port: int = 0, token: str | None = None, *, desktop=F
                 if not isinstance(data, dict):
                     raise ValueError("body must be an object")
                 with lock:
-                    if route == "/api/approvals/request":
+                    if route in {"/api/runtime/restart", "/api/runtime/reload"}:
+                        if set(data) != {"request_id"}:
+                            raise ValueError("expected request_id")
+                        if route.endswith("/reload"):
+                            cursor_home, codex_home = host_homes()
+                            result = reload_registered_mcp(gateway.context.project_path, data["request_id"], cursor_home, codex_home)
+                        else:
+                            result = request_project_restart(gateway.context.project_path, data["request_id"])
+                    elif route == "/api/approvals/request":
                         result = gateway.approvals.submit(data)
                     elif route in {"/api/approvals/ack", "/api/approvals/decide"}:
                         if set(data) != {"approval_id", "fingerprint", "outcome"}:
@@ -146,9 +194,8 @@ def main(argv=None):
     instance = secrets.token_hex(16)
     if args.desktop:
         # Host discovery for the user's DSH plugin. This token cannot make a human decision.
-        with descriptor.open("x", encoding="utf-8") as stream:
-            json.dump({"version": 1, "instance": instance, "pid": os.getpid(),
-                "url": f"http://127.0.0.1:{server.server_port}", "token": server.plugin_token}, stream)
+        _publish_desktop(gateway.ledger, descriptor, {"version": 1, "instance": instance, "pid": os.getpid(),
+            "url": f"http://127.0.0.1:{server.server_port}", "token": server.plugin_token})
         # stdin closure means the Rust owner exited; never stop native DSH tasks.
         def owner_closed():
             sys.stdin.buffer.read()

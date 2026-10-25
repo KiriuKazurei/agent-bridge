@@ -101,3 +101,21 @@ def test_unstarted_ready_tasks_can_be_replanned(gateway):
     body = chain_plan(); body["tasks"][0]["title"] = "revised before dispatch"
     gateway.plan_apply("p2", "v2", **body)
     assert gateway.ledger.get_task("t1")["title"] == "revised before dispatch"
+
+
+def test_dependency_updates_require_downstream_and_upstream_ownership(project):
+    owner = make_gateway(project)
+    owner.plan_apply("p", "v1", **chain_plan())
+    owner.cancel("stop", "t1")
+    reader = make_gateway(project, session_id="reader", access="project_read_only")
+    other = make_gateway(project, owner="other", session_id="other")
+    for gateway, code in ((reader, "access_denied"), (other, "not_owner")):
+        with pytest.raises(ConductorError) as error:
+            gateway.dependencies_update("remove", "t2", ["t1"], [], "撤销旧依赖")
+        assert error.value.code == code
+    owner.handoff("h-target", "codex", "other", "other", "t2")
+    with pytest.raises(ConductorError) as error:
+        other.dependencies_update("remove-owned-target", "t2", ["t1"], [], "只有下游所有权仍不足")
+    assert error.value.code == "not_owner"
+    owner.handoff("h-source", "codex", "other", "other", "t1")
+    assert other.dependencies_update("remove-after-handoff", "t2", ["t1"], [], "已获得双方交接")["status"] == "ready"
