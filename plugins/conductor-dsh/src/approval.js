@@ -4,7 +4,7 @@
 // `approval/asked` id is by session + callId, and an ambiguous correlation is
 // reported, never guessed.
 import path from 'node:path';
-import { nowSec, bridgeError, describeError, redact, DROP_KEYS } from './util.js';
+import { nowSec, bridgeError, describeError, redact, APPROVAL_DROP_KEYS } from './util.js';
 import { connectApprovalBridge } from '../approval-client.mjs';
 
 const OUTCOMES = ['allowed-once', 'rejected', 'cancelled', 'unavailable'];
@@ -45,7 +45,7 @@ export class ApprovalBridge {
       id: item.id, call_id: item.callId ?? null, tool_name: item.toolName ?? null,
       asked_at: item.asked_at, bridged: this.inFlight.has(item.id),
       status: this.inFlight.get(item.id)?.status ?? 'pending',
-    }, { drop: [...DROP_KEYS, 'reason'] })) };
+    }, { drop: APPROVAL_DROP_KEYS })) };
   }
 
   /**
@@ -167,11 +167,19 @@ export class ApprovalBridge {
     }
   }
 
+  /**
+   * Build the v1 submit body. `action.command` must carry the COMPLETE
+   * invocation for the human decision (spec section 3.4.4), so it is recovered
+   * from the child session's durable `tool/call` event by callId — the answerer
+   * payload itself does not include arguments. When no such event exists the
+   * command says so explicitly instead of presenting a bare tool name as if it
+   * were the command. The v1 field set is closed: no extra keys are added.
+   */
   #bindingOf(asked, req, session, project) {
     const attempt = this.tracked.get(session.id)?.attempt ?? null;
     const expires = Math.min(nowSec() + this.config.approval.maxWaitSeconds, nowSec() + 900);
-    // v1 request fields only; the controller is resolved by the core from task
-    // ownership, never self-reported here.
+    const toolName = req.toolName ?? asked.toolName ?? 'unknown-tool';
+    const callId = req.callId ?? asked.callId ?? null;
     return {
       version: 1,
       approval_id: `bridge-${session.id.slice(-12)}-${asked.id.slice(0, 8)}`,
@@ -179,13 +187,31 @@ export class ApprovalBridge {
       attempt_id: attempt,
       native_session_id: session.id,
       native_approval_id: asked.id,
-      tool_name: req.toolName ?? asked.toolName ?? null,
-      call_id: req.callId ?? asked.callId ?? null,
+      tool_name: toolName,
+      call_id: callId,
       reason: typeof req.reason === 'string' && req.reason.trim() ? req.reason.trim().slice(0, 4000) : 'native approval requested',
-      action: { command: String(req.toolName ?? asked.toolName ?? ''), cwd: session.header?.cwd ?? project,
-        sandbox_permissions: 'require_escalated' },
+      action: {
+        command: this.#describeAction(session, toolName, callId),
+        cwd: session.header?.cwd ?? project,
+        sandbox_permissions: 'require_escalated',
+      },
       expires_at: Math.floor(expires),
     };
+  }
+
+  /** Serialize the real pending invocation from the session log, if recorded. */
+  #describeAction(session, toolName, callId) {
+    try {
+      const events = session.snapshotEvents?.() ?? [];
+      const call = [...events].reverse().find(event =>
+        event.type === 'tool/call' && event.data?.callId === callId);
+      if (!call) return `${toolName} (arguments unavailable in the native v1 payload)`;
+      let args = call.data.arguments;
+      try { if (typeof args === 'string') args = JSON.parse(args); } catch { /* keep raw */ }
+      return `${call.data.name ?? toolName} ${JSON.stringify(args ?? {})}`.slice(0, 8000);
+    } catch (error) {
+      return `${toolName} (arguments unreadable: ${String(error?.message ?? error)})`;
+    }
   }
 
   /**

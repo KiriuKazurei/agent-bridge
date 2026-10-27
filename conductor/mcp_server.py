@@ -467,23 +467,36 @@ def write_message(stdout, message: dict) -> None:
 
 
 def serve(gateway) -> None:
+    from conductor.controller_presence import ControllerPresence
     server = ConductorMcp(gateway)
-    while True:
-        try:
-            message = read_message(sys.stdin)
-        except json.JSONDecodeError:
-            write_message(sys.stdout, _rpc_error(None, -32700, "parse error"))
-            continue
-        if message is None:
-            return
-        try:
-            response = server.handle(message)
-        except Exception:
-            traceback.print_exc(file=sys.stderr)
-            msg_id = message.get("id") if isinstance(message, dict) else None
-            response = _rpc_error(msg_id, -32603, "internal error")
-        if response is not None:
-            write_message(sys.stdout, response)
+    presence = ControllerPresence()
+    try:
+        while True:
+            try:
+                message = read_message(sys.stdin)
+            except json.JSONDecodeError:
+                write_message(sys.stdout, _rpc_error(None, -32700, "parse error"))
+                continue
+            if message is None:
+                return
+            params = message.get('params', {}) if isinstance(message, dict) else {}
+            tool = params.get('name', '') if isinstance(message, dict) and isinstance(params, dict) and message.get('method') == 'tools/call' else ''
+            if tool:
+                presence.begin(tool if tool in server._handlers else 'unknown_tool')
+            try:
+                response = server.handle(message)
+                if server.gateway is not None and server.gateway.connected:
+                    presence.bind(server.gateway.context.public())
+            except Exception:
+                traceback.print_exc(file=sys.stderr)
+                msg_id = message.get("id") if isinstance(message, dict) else None
+                response = _rpc_error(msg_id, -32603, "internal error")
+            if response is not None:
+                write_message(sys.stdout, response)
+            if tool:
+                presence.end()
+    finally:
+        presence.close()
 
 
 def main(argv: list[str] | None = None) -> None:

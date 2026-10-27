@@ -1,5 +1,6 @@
 #pragma once
 #include <QtWidgets>
+#include <QSvgRenderer>
 
 // Ant Design dark/compact conventions, mapped to native Qt Widgets.
 // Neutral selection and the rounded rail are deliberate reference-image overrides.
@@ -19,6 +20,18 @@ inline constexpr auto success = "#95de64";
 inline constexpr auto warning = "#ffd666";
 inline constexpr auto danger = "#ff7875";
 
+inline QIcon icon(const QString &name) {
+    QFile file(":/icons/" + name + ".svg"); file.open(QIODevice::ReadOnly);
+    auto data = file.readAll(); data.replace("<svg ", "<svg fill=\"#f0f0f0\" "); data.replace("currentColor", text);
+    QSvgRenderer renderer(data); QIcon result;
+    for (qreal dpi : {1.0, 1.25, 1.5, 2.0, 2.5, 3.0}) {
+        QPixmap pixels(qRound(navigationIconSize * dpi), qRound(navigationIconSize * dpi));
+        pixels.setDevicePixelRatio(dpi); pixels.fill(Qt::transparent); QPainter painter(&pixels);
+        renderer.render(&painter, QRectF(0, 0, navigationIconSize, navigationIconSize)); painter.end(); result.addPixmap(pixels);
+    }
+    return result;
+}
+
 inline void apply(QApplication &app) {
     QPalette palette;
     palette.setColor(QPalette::Window, QColor(canvas)); palette.setColor(QPalette::WindowText, QColor(text));
@@ -35,7 +48,19 @@ inline void apply(QApplication &app) {
       QWidget#rail { background:$surface; border:1px solid #303030; border-radius:16px; }
       QLabel#brand { font-size:15px; font-weight:600; padding:8px 2px; }
       QLabel#title { font-size:22px; font-weight:600; }
+      QLabel#pageTitle { font-size:13px; color:$secondary; }
+      QLabel#taskHeading { font-size:20px; font-weight:600; }
+      QLabel#timelineHeading { font-size:16px; font-weight:600; }
+      QWidget#timelineHost { background:$canvas; }
+      QWidget#timelineEvent { background:transparent; border-bottom:1px solid #262626; }
+      QTextBrowser#taskSummary { background:transparent; border:0; padding:0; }
+      QFrame#transferPanel { background:$surface; border:0; border-radius:10px; }
+      QLabel#transferNotice { color:$warning; padding:10px; background:#242019; border-radius:6px; }
       QLabel#muted, QLabel#summary { color:$secondary; }
+      QToolButton#harnessTile { background:transparent; border:1px solid transparent; border-radius:8px; padding:0; }
+      QToolButton#harnessTile:hover { background:#262626; }
+      QToolButton#harnessTile:checked { background:$elevated; border-color:#303030; }
+      QToolButton#harnessTile:focus { border-color:$selectionBorder; }
       QLabel#summary { padding:4px 0 8px; }
       QListWidget#navigation { background:transparent; border:0; outline:0; margin-top:20px; }
       QListWidget#navigation::item { border:1px solid transparent; border-radius:8px; padding:0 10px; margin:3px 0; }

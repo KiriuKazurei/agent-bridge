@@ -85,6 +85,26 @@ def test_content_length_and_ping_frame():
     assert message["method"] == "ping"
 
 
+def test_bound_stdio_worker_publishes_heartbeat_and_closes_its_own_connection(project):
+    import time
+    from tests.conftest import make_gateway
+    from conductor.connections import connection_snapshot
+    gateway = make_gateway(project, session_id='codex-main-1')
+    client=McpClient(mcp_process(project))
+    try:
+        client.request('initialize')
+        client.tool('conductor_connect')
+        row=next(item for item in connection_snapshot(gateway)['agents'] if item['kind']=='controller')
+        assert row['status']=='connected' and row['source']=='mcp_heartbeat'
+        first=row['last_seen']; time.sleep(0.7)
+        row=next(item for item in connection_snapshot(gateway)['agents'] if item['kind']=='controller')
+        assert row['last_seen']>first
+    finally: client.close()
+    row=next(item for item in connection_snapshot(gateway)['agents'] if item['kind']=='controller')
+    assert row['status']=='offline'
+    gateway.ledger.close()
+
+
 def test_tool_arrays_advertise_objects_and_validate_elements(gateway):
     specs = {tool["name"]: tool["inputSchema"] for tool in tool_specs()}
     for name, keys in [("conductor_plan_apply", ["requirements", "tasks", "edges"]),

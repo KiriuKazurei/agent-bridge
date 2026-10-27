@@ -1,8 +1,45 @@
 # 测试与验收
 
+## 2026-10-26 Codex 连接与原生运行状态补全
+
+复用 `test_panel` / `test_mcp_stdio` 与原 GUI smoke。先观察 6 项功能缺失失败，再实现 MCP worker 的独立实例心跳、关闭离线与 Codex 原生事件读取；另先复现旧轮次完成事件把新轮次误判为空闲，再按 turn_id 修正。无新增 suite 或 runner，转换器、DSH 插件和业务状态机未改。
+
+- 最终命令：`.venv/Scripts/python.exe -m pytest tests/test_panel.py tests/test_mcp_stdio.py -q -p no:cacheprovider --tb=short --basetemp .run-data/tests/0.2.0/codex-runtime-verified`，**47 passed、1 skipped**。跳过既有未指定 wheel 的包验收；本轮未重跑全量。覆盖真实 stdio 子进程心跳推进、关闭离线、同身份多实例独立、原生执行/完成/中止、过期不推测、旧轮事件隔离、项目绑定、源只读、正文不外泄及既有 HTTP/stdio/重启合同。
+- 真实当前聊天按环境提供的 `CODEX_THREAD_ID=01a167d0-0584-79b3-8c64-957dc21e7480` 绑定本项目；先确认当前 MCP 未绑定，重启它自己的 worker 后连接，没有切换其他项目。重新启动 worker 后绑定保留。只读核对真实 Codex `state_5.sqlite` 和匹配 rollout 的事件类型，处理 Windows verbatim cwd 前缀后匹配成功；独立复验为 MCP connected、native working、probe confirmed/method=codex_native_events。没有模型请求或任务派发。
+- Release 构建及实际 1500×940 宽窗检查、960×760 窄窗检查使用 `.run-data/ui/0.2.0/codex-state/`。宽窗使用真实 Codex 主控的 MCP 心跳与原生轮次；窄窗复用测试的真实 stdio 子进程但无 Codex 原生日志，确认 MCP 在线不伪装模型执行中。按钮随所选 Harness 切换，Codex 下实际点击主动验证；会话点击、双击详情、优先显示正在执行会话及图标/边界检查通过。
+- 只读原生检测按本机已检查的格式提供证据；没有新 API key、没有新建/恢复 Codex thread、没有写原生会话索引或复制正文。MCP telemetry 只记身份、PID、心跳和已知操作名，不记参数/工具结果。正常 worker 关闭只关闭自己的实例；旧实例退出不覆盖其他在线实例。配置读取失败或原生状态未知时不推测运行中。用户人工验收仍待完成。
+
+## 2026-10-26 可视化连接验证与会话详情
+
+复用 `test_panel` 与 `test_adapters`、既有原生 `--smoke-output`，没有新增独立 suite/runner。先观察缺失 `conductor.connections` 和 `/api/connections` 的 8 项失败，再实现；会话详情先观察缺失 source 字段的失败，再纳入心跳与历史的合并投影。
+
+- 定向最终命令：`.venv/Scripts/python.exe -m pytest tests/test_panel.py tests/test_adapters.py -k 'not desktop_plugin_lifecycle' -q -p no:cacheprovider --tb=short --basetemp .run-data/tests/0.2.0/connections-final`，**51 passed、1 skipped、1 deselected**。覆盖新鲜/过期/未来时钟/损坏/停止心跳、路由与插件分离、主控登记不等于在线、真实新心跳与缓存超时、会话目录/执行状态/历史来源、字段白名单、HTTP 权限/Origin 及主动等待不阻塞被动查询。跳过原有 Herdr 实机检查；排除的 DSH 插件生命周期属于本轮未修改的插件范围，不据此声明它通过，也未重跑全量。
+- 原生 Release 构建成功。`.run-data/ui/0.2.0/connections/wide` 为真实项目 1500×940；`narrow` 为隔离合成项目 960×760。新 connections.json 检查被动快照、图标、Harness 条目点击、会话详情匹配、双击详情、主动验证按钮及边界。早一轮实际 DSH 观察到了新心跳，但绑定父会话未上报，故只确认插件在线，不宣布路由就绪；最终实测时本项目 presence 已上报 stopping=true/updated_at=0，主动结果为 unavailable，界面如实显示停止而非延用早前绿灯。窄窗的新心跳仅由隔离测试夹具提供，不是第二次真实 DSH 验收。
+- `empty-restart` 在隔离空项目 1024×760 验证无心跳时不亮绿灯，以及原重启功能更换后端并保留记录与选择。该结果属于最终仅增加详情/图标 smoke 检查之前的同轮构建，适用范围分别保留。
+- 首次 GUI smoke 出现 0xc0000005，Windows 错误偏移落在 Qt 的 `QTreeWidgetItem::isExpanded`。定位为原树层级 smoke 跨 `processEvents` 保留裸指针，期间被自动刷新替换；已隔离同步夹具检查期间的刷新，并在事件之后按稳定 ID 重新取节点。失败摘要保留在 `connections/first-run-failure.json`，修复后重新通过原树层级检查及连接页面检查；没有忽略异常后记作通过。
+- 界面截图已打开检查；图标直接来自保留许可证的原始品牌 SVG，运行时离线。界面和后端均不发送模型请求、不派发任务、不审批或迁移原生会话。用户人工验收尚待完成；本轮未修改/安装/热加载 DSH 插件，工作区其他插件改动保持原样。能力和接口见 [WORKBENCH.md](WORKBENCH.md)。
+
 ## 2026-10-26 UI / 会话迁移迭代前快照
 
 本轮先保存当前工作区，包括 DSH 0.3.0 集成插件的进行中改动。提交前沿用完整 pytest 入口，`--basetemp .run-data/tests/0.2.0/pre-design-checkpoint`，实际结果 **176 passed、2 skipped、1 failed**。失败项为 `test_desktop_plugin_lifecycle_in_mock_native_host`：现有 Node 模拟宿主的模块解析未提供新增 `@deepseek-ai/dsh-scope` 依赖，导入 `plugins/conductor-dsh/src/mcp.js` 时出现 ERR_MODULE_NOT_FOUND。该快照不作为插件升级、真实 DSH 联调或全量通过版本；未为提交而安装依赖、修改运行插件或调用模型。
+
+本地快照已提交为 `365b40a`。之后的会话迁移基础沿用原 pytest 入口，新 `test_session_transfer` 长期负责跨 Harness 离线转换，不承担真实原生恢复验收。定向输出 `.run-data/tests/0.2.0/session-transfer`，**14 passed**；已先观察功能缺失、内容顺序与无效元数据的失败，再实现/修正。完整入口 `--basetemp .run-data/tests/0.2.0/session-transfer-full` 复验 **190 passed、2 skipped、1 failed**，失败仍为上面同一插件模拟宿主的 ERR_MODULE_NOT_FOUND；转换器没有改该插件或 mock。
+
+CLI 使用复用测试构造器生成的合成 Codex JSONL，向 `.run-data/research/sessions/handoff-demo` 导出 bundle/report/handoff，实际结果为 context_handoff、native_resume_verified=false、automatic_execution=false。没有复制真实对话作为 fixture，没有向原生会话库写入或发起模型调用。格式调查与门禁见 [SESSION_MIGRATION.md](SESSION_MIGRATION.md)。
+
+迭代前 UI 审视使用新构建的原生窗口，1500×940、DPR 1.5，截图与 workbench/chrome/hierarchy 等结果在 `.run-data/ui/0.2.0/design-audit`，已检查展开/折叠/审批空状态三张实际图。该阶段尚未修改布局；随后已按用户组合选择实现，最新结果见下一节。审视记录见 [UI_UX_REVIEW.md](UI_UX_REVIEW.md)。
+
+## 2026-10-26 已选组合布局与桌面离线迁移
+
+后续独立分页调整：只修改 `migrationview.{h,cpp}` 布局和原有 smoke 检查，不改转换器/HTTP 合同。重新 Release 构建并在同一隔离夹具验证 1500×940 与 960×760，输出 `hybrid/migration-page-wide`、`hybrid/migration-page-narrow`，各 **11 项迁移检查通过**；已实际查看两张 migration.png。覆盖顶部表单、整页宽度预览、底部操作、兼容性标签及真实离线导出。未重复运行 Python 全量测试，以下全量结果仍属于此前后端版本。
+
+- 基线为本地提交 `365b40a` 加本轮未提交改动。复用原 `test_panel`、`test_session_transfer`、GUI smoke 入口；合成 JSONL 构造器归并到 `tests/conftest.py`，没有复制真实对话、另建独立 runner 或退役既有覆盖。
+- 定向命令：`.venv/Scripts/python.exe -m pytest tests/test_panel.py tests/test_session_transfer.py -q -p no:cacheprovider --tb=short --basetemp .run-data/tests/0.2.0/hybrid-contract`，**27 passed**。新增桌面接口先确认缺失路由的失败，再实现；覆盖 human/read/plugin/Origin 边界、预览指纹绑定、源变化拒绝、固定输出目录、幂等导出与源不变。转换器合同继续覆盖三种来源的明确支持范围。
+- 全量命令沿用统一入口，`--basetemp .run-data/tests/0.2.0/hybrid-full`，**191 passed、2 skipped、1 failed**。失败仍为迭代前同一 DSH 模拟宿主缺少 `@deepseek-ai/dsh-scope`；本轮未修改该插件或 mock，不声明全量通过。未设置真实 Herdr 或 wheel 验收环境变量。
+- `scripts/build-desktop.ps1 -Deploy` 原生 Release 构建成功。沿用 `--smoke-output`，新增 `--smoke-transfer` 只对明确的合成来源执行真实检查和离线导出；不调用模型，不写入原生会话库，不触发真实审批。
+- `.run-data/ui/0.2.0/hybrid/` 保留宽窗真实账本（1500×940）、隔离多状态夹具（1500×940）、窄窗夹具（960×760）、空项目（1024×760）的截图和机器结果。树筛选/双击折叠/层级保持、任务切换与依赖跳转、单行省略、导航/窗口控件、图标尺寸检查均通过；夹具宽窗和窄窗的迁移七项检查通过，包括预览后才允许导出、实际生成文件、固定主动作可见及不宣称原生恢复。
+- 最后一次窄窗工具栏调整后重新验证宽窗与窄窗；空项目及宽窗多状态结果属于该调整前的同轮构建，不冒充最新可执行文件的重复验证。最终文件与构建对应关系记录在 `hybrid/runtime-verification.json`。合成迁移包仅写入隔离夹具项目。
+- 已打开源设计与运行截图，并以同一输入的全图及局部对照完成视觉修正；结果见 [design-qa.md](../design-qa.md)。真实可见窗口截图与服务状态、Python 测试各自保留证据，尚未进行用户人工验收、屏幕阅读器或跨显示器 DPI 验收。
 
 统一入口为项目 `.venv\Scripts\python.exe -m pytest`，复用现有 fixture 和 suites；没有新增任务专用 runner。测试不自动下载依赖、不调用模型、不安装 DSH 插件。
 
@@ -24,6 +61,8 @@ New-Item -ItemType Directory -Force .run-data/tests/0.2.0 | Out-Null
 | Conductor 自重启、运行时目录与恢复 | test_mcp_stdio、test_panel、desktop-plugin.test.mjs；现有 GUI smoke --smoke-restart / --smoke-reload | 真工作进程更换与新代码加载、原绑定/只读/审批/尝试保留、项目隔离、崩溃遗留发现文件恢复、活实例拒绝、A/B/A幂等和双宿主解析/写入失败恢复。一键重启只改临时夹具里的 Conductor 代次并保留其他服务器的密钥；不改用户主目录或调用模型 |
 | worktree、依赖集成与 Windows ACL 准备 | test_workspaces | 真实临时 Git 仓库与目录 ACL；不改用户项目 ACL |
 | 本地面板 HTTP | test_panel | 真 loopback HTTP、临时账本；不等于可见 UI |
+| 连接验证与会话详情 | test_panel、test_adapters、test_mcp_stdio；原 GUI --smoke-output 的 connections.json | DSH/MCP 心跳、独立实例、Codex 原生轮次与工作区隔离、过期/旧轮不推测、主动验证、点击 Harness/会话；不代表模型账号可用或原生续聊 |
+| 会话离线转换与桌面导出 | test_session_transfer、test_panel；原 GUI --smoke-transfer | 合成 Codex/Claude/DSH 明文合同、分支与顺序、源只读/不覆盖、权限和预览指纹；实际离线包不代表目标原生恢复 |
 | 审批持久化、父聊天路由、争用与失效 | test_approvals、test_panel | 原生审批用夹具；覆盖真实 SQLite 多连接与 HTTP 三种令牌 |
 | DSH 审批客户端与多项目插件 | 现有 desktop-plugin.test.mjs，由 test_adapters 调用 | 关联指纹、取消、回执、离线安装/升级、多项目动态发现、父会话隔离与全局并发上限；不调用模型或原生提权 |
 | 上游拒绝分类与历史失败重评估 | test_adapters、desktop-plugin.test.mjs、test_fsm_integration_mock、test_mcp_stdio；共享 failure-cases.json | Python/JS 分类一致、旧 executor 保留、有审计恢复、证据/配置失效、原主控与预算守卫；夹具不代表供应商恢复 |
@@ -34,7 +73,7 @@ New-Item -ItemType Directory -Force .run-data/tests/0.2.0 | Out-Null
 
 `CONDUCTOR_HERDR_LIVE=1` 只启用真实 Herdr 连接/JSON 列表检查，不派发模型任务。真实 Harness 验收与测试夹具分开记录。
 
-源码版本为 0.2.0；当前实现基于 HEAD a8cbf15 加工作区未提交改动。测试输出位于 `.run-data/tests/0.2.0/`，打包输出位于 `.run-data/packages/`，运行期状态位于项目 `.conductor/`，三者用途不同。定位现场和安装恢复备份暂时保留，不清理业务账本和任务 worktree。
+源码版本为 0.2.0；当前实现基于 HEAD 365b40a 加工作区未提交改动。测试输出位于 `.run-data/tests/0.2.0/`，打包输出位于 `.run-data/packages/`，运行期状态位于项目 `.conductor/`，三者用途不同。定位现场和安装恢复备份暂时保留，不清理业务账本和任务 worktree。
 
 ## 2026-10-23 实际结果
 

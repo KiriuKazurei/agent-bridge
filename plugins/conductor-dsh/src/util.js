@@ -184,11 +184,51 @@ export function redact(value, options = {}, depth = 0) {
   return out;
 }
 
-/** Free-text fields that must never reach a catalog, heartbeat, or export. */
+/**
+ * Free-text fields that must never reach a catalog, heartbeat, or export.
+ * `reason` is deliberately absent: a diagnostic reason such as
+ * "no native parent session bound yet" is a fact, while an approval's reason is
+ * dropped at its own call site (the approval snapshot passes an explicit drop).
+ */
 export const DROP_KEYS = Object.freeze([
-  'prompt', 'plugin_token', 'token', 'command', 'arguments', 'result', 'reason',
+  'prompt', 'plugin_token', 'token', 'command', 'arguments', 'result',
   'user_reply', 'error_path', 'env', 'headers', 'content', 'body',
 ]);
+
+/** Fields dropped only where a native approval payload is rendered. */
+export const APPROVAL_DROP_KEYS = Object.freeze([...DROP_KEYS, 'reason']);
+
+/**
+ * Fail loudly when a value would not survive JSON round-tripping.
+ *
+ * `JSON.stringify(Promise)` and `JSON.stringify(function)` both produce `{}`
+ * or `undefined` silently — the exact bug class that once shipped a panel
+ * field as `{}`. Contracts are checked at the boundary instead: a method that
+ * returns something non-serializable is a coding error with a named path.
+ */
+export function assertJsonable(value, path = 'value', depth = 0) {
+  if (value === null || value === undefined) return;
+  if (depth > 8) return; // bounded walk; the shapes this plugin returns are shallow
+  switch (typeof value) {
+    case 'string':
+    case 'number':
+    case 'boolean':
+      return;
+    case 'function':
+    case 'symbol':
+    case 'bigint':
+      throw new TypeError(`non-serializable ${typeof value} at ${path}`);
+    case 'object':
+    default: {
+      if (typeof value.then === 'function') throw new TypeError(`unresolved Promise at ${path} (await it before returning)`);
+      if (Array.isArray(value)) {
+        value.forEach((item, index) => assertJsonable(item, `${path}[${index}]`, depth + 1));
+        return;
+      }
+      for (const [key, item] of Object.entries(value)) assertJsonable(item, `${path}.${key}`, depth + 1);
+    }
+  }
+}
 
 /** One-line summary of an unknown thrown value, without trusting its coercion. */
 export function describeError(value) {
@@ -220,9 +260,30 @@ export const delay = (ms, signal) => new Promise((resolve, reject) => {
   signal?.addEventListener('abort', onAbort, { once: true });
 });
 
-/** Profile identity source: never a PID, and it says where the value came from. */
-export function profileRootHint() {
-  const dir = process.env.DSH_PROFILE_DIR;
-  if (typeof dir === 'string' && dir.trim()) return { profile_dir: dir, source: 'DSH_PROFILE_DIR' };
-  return { profile_dir: path.join(os.homedir(), '.dsh'), source: 'home-fallback' };
+/**
+ * Profile identity source. Never a PID.
+ *
+ * Preference order matters because each source is stable across restarts but
+ * only some distinguish two profiles on one machine:
+ *   1. `DSH_PROFILE_DIR` — set by profile-launched shells; the exact profile.
+ *   2. The plugin's own installation path — a bundle lives inside exactly one
+ *      profile (`<profile>/node_modules/conductor-dsh` or
+ *      `<profile>/plugin-packages/...`), so it identifies that profile even
+ *      when the Host process carries no environment marker.
+ *   3. The DSH home directory — last resort, explicitly labelled as shared, so
+ *      a multi-profile conflict can be diagnosed instead of silently merging.
+ */
+export function profileRootHint(packageRoot) {
+  const fromEnv = process.env.DSH_PROFILE_DIR;
+  if (typeof fromEnv === 'string' && fromEnv.trim()) {
+    return { profile_dir: fromEnv.trim(), source: 'DSH_PROFILE_DIR', shared: false };
+  }
+  const fromName = process.env.DSH_PROFILE;
+  if (typeof fromName === 'string' && fromName.trim()) {
+    return { profile_dir: `profile:${fromName.trim()}`, source: 'DSH_PROFILE', shared: false };
+  }
+  if (typeof packageRoot === 'string' && packageRoot) {
+    return { profile_dir: `install:${packageRoot}`, source: 'package-install-path', shared: false };
+  }
+  return { profile_dir: path.join(os.homedir(), '.dsh'), source: 'home-fallback', shared: true };
 }

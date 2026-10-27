@@ -244,15 +244,15 @@ int DependencyView::edgeCount() const { int n = 0; for (auto *item : graphScene.
 Workbench::Workbench(QWidget *parent) : QWidget(parent) {
     auto *layout = new QVBoxLayout(this); layout->setContentsMargins(0, 0, 0, 0); layout->setSpacing(10);
     auto *toolbar = new QHBoxLayout;
-    auto *searchLabel = label("查找任务"); search->setAccessibleName("查找任务"); search->setPlaceholderText("搜索名称、状态或会话"); searchLabel->setBuddy(search);
+    search->setAccessibleName("查找任务"); search->setPlaceholderText("搜索名称、状态或会话");
     statusFilter->addItems({"全部状态", "需要关注", "执行中", "等待派发", "已验收", "已取消"}); statusFilter->setAccessibleName("任务状态筛选");
     auto *reset = new QPushButton("所有 Agent"); reset->setAccessibleName("清除 Agent 范围筛选");
     agentToggle->setText("收起 Agent 栏"); agentToggle->setCheckable(true); agentToggle->setChecked(true);
     agentToggle->setAccessibleName("显示 Agent 栏"); agentToggle->setToolTip("显示或收起 Agent 栏 · Ctrl+Shift+B");
-    toolbar->addWidget(agentToggle); toolbar->addWidget(searchLabel); toolbar->addWidget(search, 1); toolbar->addWidget(statusFilter); toolbar->addWidget(reset); layout->addLayout(toolbar);
-    auto *progressRow = new QHBoxLayout; progressSummary->setObjectName("muted"); progressRow->addWidget(progressSummary);
-    progressRow->addStretch(); progress->setTextVisible(false); progress->setAccessibleName("任务验收完成数"); progress->setFixedSize(140, 4); progressRow->addWidget(progress); layout->addLayout(progressRow);
+    agentToggle->setIcon(Theme::icon("menu-fold"));
+    toolbar->addWidget(agentToggle);  toolbar->addWidget(search, 1); toolbar->addWidget(statusFilter); toolbar->addWidget(reset);
     auto *agentBody = new QWidget; auto *agentLayout = new QVBoxLayout(agentBody); agentLayout->setContentsMargins(0, 0, 0, 0); agentLayout->setSpacing(6);
+    agentSearch->setPlaceholderText("搜索 Agent、会话或任务"); agentSearch->setAccessibleName("搜索 Agent 会话树"); agentLayout->addWidget(agentSearch);
     treeDepth->addItems({"显示任务", "仅看 Agent", "仅看主控"}); treeDepth->setPlaceholderText("自定义层级"); treeDepth->setAccessibleName("Agent 树显示层级");
     agentLayout->addWidget(treeDepth);
     agents->setHeaderHidden(true); agents->setColumnCount(1); agents->setRootIsDecorated(true);
@@ -261,30 +261,31 @@ Workbench::Workbench(QWidget *parent) : QWidget(parent) {
     agents->setAccessibleDescription("单击筛选任务，双击主控或子 Agent 折叠展开；左右键同样可用。");
     agentLayout->addWidget(agents, 1); history->setAccessibleName("显示历史执行会话及其关联任务"); agentLayout->addWidget(history);
     auto *treeLegend = label("单击名称筛选 · 双击收起展开\n左右键切换层级 · 灰线表示关系", "muted"); treeLegend->setWordWrap(true); agentLayout->addWidget(treeLegend);
-    agentPane = pane("Agent 关系", agentBody); agentPane->setMinimumWidth(240);
+    agentPane = pane("Agent 会话", agentBody); agentPane->setMinimumWidth(240);
     split->setChildrenCollapsible(false); split->addWidget(agentPane);
-    auto *right = new QSplitter(Qt::Vertical); right->setChildrenCollapsible(false);
-    auto *board = new QWidget; auto *boardLayout = new QVBoxLayout(board); boardLayout->setContentsMargins(0, 0, 0, 0); boardLayout->setSpacing(7);
-    scopeLabel->setObjectName("paneTitle"); scopeLabel->setFixedHeight(28); boardLayout->addWidget(scopeLabel);
-    cardScroll->setWidgetResizable(true); cardScroll->setFrameShape(QFrame::NoFrame); cardScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-    cardHost->setLayout(cardLayout); cardLayout->setContentsMargins(0, 0, 4, 0); cardLayout->setSpacing(10); cardLayout->setAlignment(Qt::AlignTop); cardLayout->setSizeConstraint(QLayout::SetMinAndMaxSize);
-    cardScroll->setWidget(cardHost); cardScroll->viewport()->installEventFilter(this); boardLayout->addWidget(cardScroll, 1);
-    empty->setObjectName("emptyState"); empty->setWordWrap(true); empty->setAlignment(Qt::AlignCenter); boardLayout->addWidget(empty); empty->hide();
-    right->addWidget(board);
+    auto *right = new QWidget; auto *rightLayout = new QVBoxLayout(right); rightLayout->setContentsMargins(0, 0, 0, 0); rightLayout->setSpacing(10);
+    auto *header = new QVBoxLayout; header->setSpacing(4);
+    selectionTitle->setObjectName("taskHeading"); selectionTitle->setFixedHeight(32); header->addWidget(selectionTitle);
+    selectionMeta->setObjectName("muted"); selectionMeta->setFixedHeight(22); header->addWidget(selectionMeta); rightLayout->addLayout(header); rightLayout->addLayout(toolbar);
+    scopeLabel->setObjectName("paneTitle"); scopeLabel->setFixedHeight(24); rightLayout->addWidget(scopeLabel);
+    cardScroll->setWidgetResizable(true); cardScroll->setFrameShape(QFrame::NoFrame);
+    cardScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded); cardScroll->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff); cardScroll->setFixedHeight(120);
+    cardHost->setLayout(cardLayout); cardLayout->setContentsMargins(0, 0, 0, 6); cardLayout->setSpacing(8); cardLayout->setAlignment(Qt::AlignLeft | Qt::AlignTop);
+    cardScroll->setWidget(cardHost); cardScroll->viewport()->installEventFilter(this); rightLayout->addWidget(cardScroll);
+    empty->setObjectName("emptyState"); empty->setWordWrap(true); empty->setAlignment(Qt::AlignCenter); rightLayout->addWidget(empty); empty->hide();
     lowerSplit->setChildrenCollapsible(false);
-    auto *graphBody = new QWidget; auto *graphLayout = new QVBoxLayout(graphBody); graphLayout->setContentsMargins(0, 0, 0, 0); graphLayout->setSpacing(6);
-    auto *graphLegend = label("前置 → 后续 · 点击切换", "muted"); graphLegend->setWordWrap(true);
+    timelineHost->setObjectName("timelineHost"); timelineHost->setLayout(timelineLayout); timelineLayout->setContentsMargins(4, 8, 10, 8); timelineLayout->setSpacing(0); timelineLayout->setAlignment(Qt::AlignTop);
+    timelineScroll->setObjectName("taskTimeline"); timelineScroll->setWidgetResizable(true); timelineScroll->setFrameShape(QFrame::NoFrame); timelineScroll->setWidget(timelineHost);
+    timelineScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff); timelineScroll->setAccessibleName("所选任务执行时间线");
+    auto *graphBody = new QWidget; auto *graphLayout = new QVBoxLayout(graphBody); graphLayout->setContentsMargins(0, 8, 0, 0); graphLayout->setSpacing(6);
     auto *fitButton = new QPushButton("适应"); fitButton->setAccessibleName("缩放以显示当前任务的上下游");
-    auto *graphTools = new QHBoxLayout; graphTools->addWidget(graphLegend, 1); graphTools->addWidget(fitButton); graphLayout->addLayout(graphTools); graphLayout->addWidget(dependency, 1);
-    relationPane = pane("任务依赖", graphBody); lowerSplit->addWidget(relationPane);
-    auto *details = new QWidget; auto *detailsLayout = new QVBoxLayout(details); detailsLayout->setContentsMargins(0, 0, 0, 0); detailsLayout->setSpacing(6);
-    selectionTitle->setObjectName("paneTitle"); selectionTitle->setFixedHeight(28); detailsLayout->addWidget(selectionTitle);
-    auto *tabs = new QTabWidget; description->setOpenLinks(false); description->setAccessibleName("当前任务摘要及上下游链接"); description->setMinimumWidth(230);
+    auto *graphTools = new QHBoxLayout; graphTools->addWidget(label("前置 → 后续 · 点击切换", "muted"), 1); graphTools->addWidget(fitButton); graphLayout->addLayout(graphTools); graphLayout->addWidget(dependency, 1);
     raw->setReadOnly(true); raw->setAccessibleName("任务原始记录"); raw->setLineWrapMode(QPlainTextEdit::WidgetWidth);
-    tabs->addTab(description, "任务摘要"); tabs->addTab(raw, "原始记录"); detailsLayout->addWidget(tabs, 1);
-    inspectorPane = pane("任务详情", details); lowerSplit->addWidget(inspectorPane); lowerSplit->setSizes({360, 400});
-    lowerModes->addWidget(lowerSplit); lowerModes->addWidget(lowerTabs); lowerTabs->setAccessibleName("当前任务关系与详情");
-    right->addWidget(lowerModes); right->setSizes({430, 260});
+    activityTabs->setObjectName("activityTabs"); activityTabs->addTab(timelineScroll, "执行时间线"); activityTabs->addTab(graphBody, "依赖关系"); activityTabs->addTab(raw, "原始记录");
+    relationPane = activityTabs; lowerSplit->addWidget(relationPane);
+    description->setObjectName("taskSummary"); description->setOpenLinks(false); description->setAccessibleName("当前任务摘要及上下游链接"); description->setMinimumWidth(230);
+    inspectorPane = pane("任务摘要", description); inspectorPane->setMinimumWidth(250); lowerSplit->addWidget(inspectorPane); lowerSplit->setSizes({600, 290}); lowerSplit->setStretchFactor(0, 1);
+    lowerModes->addWidget(lowerSplit); lowerModes->addWidget(lowerTabs); lowerTabs->setAccessibleName("任务活动与详情"); rightLayout->addWidget(lowerModes, 1);
     split->addWidget(right); split->setSizes({agentWidth, 940}); split->setStretchFactor(1, 1); layout->addWidget(split, 1);
     connect(agentToggle, &QPushButton::clicked, this, [this]() { toggleAgents(); });
     auto *toggle = new QShortcut(QKeySequence("Ctrl+Shift+B"), this); connect(toggle, &QShortcut::activated, this, [this]() { toggleAgents(); });
@@ -292,6 +293,7 @@ Workbench::Workbench(QWidget *parent) : QWidget(parent) {
     connect(statusFilter, &QComboBox::currentIndexChanged, this, [this]() { renderCards(); });
     connect(reset, &QPushButton::clicked, this, [this]() { resetScope(); });
     connect(history, &QCheckBox::toggled, this, [this]() { renderAgents(); renderCards(); });
+    connect(agentSearch, &QLineEdit::textChanged, this, [this]() { resetScope(); renderAgents(); renderCards(); });
     connect(agents, &QTreeWidget::currentItemChanged, this, [this](QTreeWidgetItem *item) { if (!rebuilding) scopeChanged(item); });
     agents->foldChanged = [this](const QString &id, bool folded) {
         if (folded) collapsedNodes.insert(id); else collapsedNodes.remove(id);
@@ -312,6 +314,7 @@ void Workbench::toggleAgents() {
     if (collapsed) agentWidth = split->sizes().value(0, agentWidth);
     agentPane->setVisible(!collapsed);
     agentToggle->setChecked(!collapsed); agentToggle->setText(collapsed ? "展开 Agent 栏" : "收起 Agent 栏");
+    agentToggle->setIcon(Theme::icon(collapsed ? "menu-unfold" : "menu-fold"));
     if (!collapsed) split->setSizes({agentWidth, qMax(1, split->width() - agentWidth - split->handleWidth())});
 }
 
@@ -322,10 +325,6 @@ void Workbench::setState(const QJsonObject &value) {
     agentModels = sessionAgents(agentModels, taskModels);
     if (treeDepth->currentIndex() >= 0) applyHierarchyDepth(treeDepth->currentIndex());
     tasksById.clear(); for (const auto &v : taskModels) tasksById.insert(str(v.toObject(), "task_id"), v.toObject());
-    const auto totals = projection.value("progress").toObject(); const int total = totals.value("total").toInt(), accepted = totals.value("accepted").toInt();
-    progress->setRange(0, qMax(1, total)); progress->setValue(accepted);
-    progressSummary->setText(total ? QString("验收完成 %1 / %2    ·    已取消 %3").arg(accepted).arg(total).arg(totals.value("cancelled").toInt()) : "暂无待验收任务");
-    progress->setToolTip("按主控 accepted 计数，已取消任务不计入验收分母；卡片流程阶段不表示模型完成百分比。");
     renderAgents();
     const bool initialSelection = !tasksById.contains(selectedId);
     if (initialSelection) {
@@ -343,7 +342,7 @@ void Workbench::setState(const QJsonObject &value) {
         }
     }
     renderCards(); renderSelection();
-    if (initialSelection) QTimer::singleShot(0, this, [this]() { if (cards.contains(selectedId)) cardScroll->ensureWidgetVisible(cards.value(selectedId), 10, 10); });
+    if (initialSelection) QTimer::singleShot(60, this, [this]() { cardLayout->activate(); if (cards.contains(selectedId)) cardScroll->ensureWidgetVisible(cards.value(selectedId), 10, 10); });
     const auto version = QJsonDocument(tasksById.value(selectedId)).toJson(QJsonDocument::Compact);
     if (!selectedId.isEmpty() && version != selectedVersion) { selectedVersion = version; if (taskSelected) taskSelected(selectedId); }
 }
@@ -380,7 +379,7 @@ void Workbench::renderAgents() {
         row->setData(0, Qt::UserRole + 1, node.value("task_ids").toArray().toVariantList()); row->setData(0, Qt::UserRole + 3, kind);
         if (kind == "controller") row->setData(0, Qt::UserRole + 5, workerCounts.value(id));
         row->setToolTip(0, title + "\n" + sub + "\n会话：" + str(node, "session_id") + "\n" + str(node, "label") + "\n" + str(node, "attempt_id"));
-        row->setSizeHint(0, QSize(205, 56)); agentRows.insert(id, row); agentsById.insert(id, node);
+        row->setSizeHint(0, QSize(205, 48)); agentRows.insert(id, row); agentsById.insert(id, node);
     }
     auto addTask = [this](const QString &parentId, const QString &taskId) {
         if (!agentRows.contains(parentId) || !tasksById.contains(taskId)) return;
@@ -389,7 +388,7 @@ void Workbench::renderAgents() {
         row->setText(0, str(task, "title").simplified() + "\n任务 · " + statusName(str(task, "status")));
         row->setData(0, Qt::UserRole, key); row->setData(0, Qt::UserRole + 1, QVariantList{taskId});
         row->setData(0, Qt::UserRole + 3, "task"); row->setData(0, Qt::UserRole + 4, taskId);
-        row->setToolTip(0, str(task, "title") + "\n任务：" + taskId); row->setSizeHint(0, QSize(205, 52)); agentRows.insert(key, row);
+        row->setToolTip(0, str(task, "title") + "\n任务：" + taskId); row->setSizeHint(0, QSize(205, 48)); agentRows.insert(key, row);
     };
     for (const auto &value : agentModels) {
         const auto node = agentsById.value(str(value.toObject(), "id")); if (str(node, "kind") != "worker") continue;
@@ -404,8 +403,23 @@ void Workbench::renderAgents() {
             && it.value()->parent()->data(0, Qt::UserRole + 3).toString() == "controller") it.value()->setHidden(!directTasksVisible);
     }
     if (!scopeId.isEmpty() && !agentRows.contains(scopeId)) scopeId.clear();
+    filterAgents();
     normalizeScope();
     agents->verticalScrollBar()->setValue(scroll); rebuilding = false;
+}
+
+void Workbench::filterAgents() {
+    const auto query = agentSearch->text().trimmed();
+    std::function<bool(QTreeWidgetItem *, bool)> filter = [&](QTreeWidgetItem *row, bool ancestorMatched) {
+        const bool own = query.isEmpty() || row->toolTip(0).contains(query, Qt::CaseInsensitive) || row->text(0).contains(query, Qt::CaseInsensitive);
+        bool child = false;
+        for (int i = 0; i < row->childCount(); ++i) child = filter(row->child(i), ancestorMatched || own) || child;
+        const bool directTaskHidden = !directTasksVisible && row->parent()
+            && row->parent()->data(0, Qt::UserRole + 3) == "controller" && row->data(0, Qt::UserRole + 3) == "task";
+        row->setHidden(directTaskHidden || !(own || ancestorMatched || child));
+        return !row->isHidden();
+    };
+    for (int i = 0; i < agents->topLevelItemCount(); ++i) filter(agents->topLevelItem(i), false);
 }
 
 QString Workbench::foldedGroup(const QJsonObject &task) const {
@@ -429,7 +443,7 @@ void Workbench::setHierarchyDepth(int depth) {
 }
 
 void Workbench::renderCards() {
-    const int scroll = cardScroll->verticalScrollBar()->value();
+    const int scroll = cardScroll->horizontalScrollBar()->value();
     const QString focused = qApp->focusWidget() ? qApp->focusWidget()->property("taskId").toString() : QString();
     qDeleteAll(cards); cards.clear();
     qDeleteAll(groupCards); groupCards.clear();
@@ -442,7 +456,7 @@ void Workbench::renderCards() {
     for (const auto &v : taskModels) {
         const auto t = v.toObject(); const auto id = str(t, "task_id"), status = str(t, "status");
         if (!scopeId.isEmpty() && !scope.contains(id)) continue;
-        const auto names = statusName(status) + str(t, "title") + id + str(t, "native_session_id") + str(t, "controller_label");
+        const auto names = statusName(status) + str(t, "title") + id + str(t, "native_session_id") + str(t, "native_parent_session_id") + str(t, "controller_label");
         if (!names.contains(query, Qt::CaseInsensitive)) continue;
         const int filter = statusFilter->currentIndex();
         if (filter == 1 && !QStringList{"blocked", "failed", "completed", "in_review", "rework"}.contains(status)) continue;
@@ -453,42 +467,28 @@ void Workbench::renderCards() {
         const auto group = foldedGroup(t);
         if (!group.isEmpty()) { foldedTasks[group].append(t); ++foldedCount; continue; }
         auto *card = new QPushButton(cardHost); card->setObjectName("taskCard"); card->setCheckable(true); card->setChecked(id == selectedId);
-        card->setProperty("taskId", id); card->setProperty("tone", tone(status)); card->setFixedHeight((compact ? 168 : 184) + (t.value("pending_approvals").toInt() ? 26 : 0)); card->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+        card->setProperty("taskId", id); card->setProperty("tone", tone(status)); card->setFixedSize(228, 86);
         card->setAccessibleName(str(t, "title") + "，" + statusName(status)); card->setAccessibleDescription(str(t.value("phase").toObject(), "label") + "；" + str(t, "controller_label"));
         card->setToolTip(str(t, "title") + "\n任务：" + id + "\n子会话：" + str(t, "native_session_id"));
-        auto *body = new QVBoxLayout(card); body->setContentsMargins(13, compact ? 9 : 12, 13, compact ? 9 : 12); body->setSpacing(compact ? 4 : 7);
-        auto *header = new QHBoxLayout; auto *badge = label(statusName(status), "statusBadge"); badge->setProperty("tone", tone(status));
-        header->addWidget(badge); header->addStretch(); header->addWidget(label(str(t, "executor").section(':', 0, 0).toUpper(), "muted")); body->addLayout(header);
-        auto *title = new ElidedLabel; title->setObjectName("cardTitle"); title->setText(str(t, "title")); title->setFixedHeight(28); body->addWidget(title);
-        const QString childSession = str(t, "native_session_id");
-        auto *owner = new ElidedLabel; owner->setObjectName("muted"); owner->setText(childSession.isEmpty() ? QString("子会话未记录") : "会话 " + shortSession(childSession));
-        owner->setToolTip(childSession.isEmpty() ? QString("子会话未记录") : childSession); owner->setFixedHeight(24); body->addWidget(owner); owner->setVisible(!compact);
-        const auto phase = t.value("phase").toObject(); const int step = phase.value("index").toInt();
-        auto *steps = new QHBoxLayout; steps->setSpacing(4);
-        for (int i = 0; i < 5; ++i) {
-            auto *part = label(phase.value("steps").toArray().at(i).toString(), "phaseStep"); part->setAlignment(Qt::AlignCenter);
-            part->setProperty("phase", i < step ? "done" : i == step ? "current" : "future"); part->setProperty("tone", tone(status)); steps->addWidget(part, 1);
-        }
-        body->addLayout(steps);
-        const int deps = t.value("upstream").toArray().size();
-        const QString relation = deps ? QString("上游 %1/%2 已验收").arg(t.value("upstream_accepted").toInt()).arg(deps) : "无前置依赖";
-        auto *bottom = new ElidedLabel; bottom->setObjectName("muted"); bottom->setText(str(phase, "label") + "  ·  " + relation); bottom->setFixedHeight(24); body->addWidget(bottom);
-        if (t.value("pending_approvals").toInt()) body->addWidget(label(QString("待审批 %1 项").arg(t.value("pending_approvals").toInt()), "attentionText"));
+        auto *body = new QVBoxLayout(card); body->setContentsMargins(12, 10, 12, 10); body->setSpacing(4);
+        auto *title = new ElidedLabel; title->setObjectName("cardTitle"); title->setText(str(t, "title")); title->setFixedHeight(24); body->addWidget(title);
+        auto *line = new QHBoxLayout; auto *badge = label(statusName(status), "statusBadge"); badge->setProperty("tone", tone(status));
+        line->addWidget(badge); line->addStretch(); line->addWidget(label(str(t, "executor").section(':', 0, 0).toUpper(), "muted")); body->addLayout(line);
         for (auto *child : card->findChildren<QWidget *>()) child->setAttribute(Qt::WA_TransparentForMouseEvents);
         connect(card, &QPushButton::clicked, this, [this, id]() { selectTask(id); }); cards.insert(id, card);
     }
     for (auto it = foldedTasks.begin(); it != foldedTasks.end(); ++it) {
         const auto id = it.key(); const auto node = agentsById.value(id);
-        auto *card = new QPushButton(cardHost); card->setObjectName("taskCard"); card->setFixedHeight(144);
+        auto *card = new QPushButton(cardHost); card->setObjectName("taskCard"); card->setFixedSize(270, 100);
         card->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed); card->setProperty("groupId", id);
-        auto *body = new QVBoxLayout(card); body->setContentsMargins(14, 12, 14, 12); body->setSpacing(8);
+        auto *body = new QVBoxLayout(card); body->setContentsMargins(12, 8, 12, 8); body->setSpacing(2);
         body->addWidget(label(str(node, "kind") == "controller" ? "主控 · 任务已收起" : "子 Agent · 任务已收起", "muted"));
-        auto *name = new ElidedLabel; name->setObjectName("cardTitle"); name->setText(agentRows.value(id)->text(0).section('\n', 0, 0)); name->setFixedHeight(26); body->addWidget(name);
+        auto *name = new ElidedLabel; name->setObjectName("cardTitle"); name->setText(agentRows.value(id)->text(0).section('\n', 0, 0)); name->setFixedHeight(22); body->addWidget(name);
         int accepted = 0, attention = 0;
         for (const auto &value : it.value()) { const auto status = str(value.toObject(), "status"); accepted += status == "accepted"; attention += tone(status) == "warning" || tone(status) == "danger"; }
         auto *counts = new ElidedLabel; counts->setObjectName("muted");
         counts->setText(QString("%1 个匹配任务 / 共 %2 个 · %3 已验收 · %4 需关注").arg(it.value().size()).arg(node.value("task_ids").toArray().size()).arg(accepted).arg(attention));
-        counts->setFixedHeight(24); body->addWidget(counts);
+        counts->setFixedHeight(20); body->addWidget(counts);
         body->addWidget(label(str(node, "kind") == "controller"
             ? QString("%1 个子 Agent · 展开子 Agent").arg(agentRows.value(id)->data(0, Qt::UserRole + 5).toInt()) : "展开查看任务", "muted"));
         card->setAccessibleName(name->fullValue() + "，" + counts->fullValue() + "，展开任务"); card->setToolTip(card->accessibleName());
@@ -510,21 +510,21 @@ void Workbench::renderCards() {
     empty->setText(taskModels.isEmpty() ? "暂无任务计划\n在主控聊天创建计划后，Agent 与任务将出现在这里。" : "当前范围没有匹配的任务\n清空搜索、切换状态或选择“所有 Agent”。");
     const bool noItems = cards.isEmpty() && groupCards.isEmpty();
     empty->setVisible(noItems); cardScroll->setVisible(!noItems); columnCount = 0; layoutCards();
-    cardScroll->verticalScrollBar()->setValue(scroll); if (cards.contains(focused)) cards.value(focused)->setFocus(Qt::OtherFocusReason);
+    cardScroll->horizontalScrollBar()->setValue(scroll); if (cards.contains(focused)) cards.value(focused)->setFocus(Qt::OtherFocusReason);
 }
 
 void Workbench::layoutCards() {
-    const int width = cardScroll->viewport()->width(); const int columns = width >= 900 ? 3 : width >= 610 ? 2 : 1;
+    const int columns = qMax(1, int(cards.size() + groupCards.size()));
     if (columns == columnCount) return; columnCount = columns;
     while (auto *item = cardLayout->takeAt(0)) delete item;
-    for (int c = 0; c < 3; ++c) cardLayout->setColumnStretch(c, c < columns ? 1 : 0);
+    for (int c = 0; c < qMax(columnCount, columns) + 1; ++c) cardLayout->setColumnStretch(c, 0);
     int index = 0;
     QSet<QString> placed;
     for (const auto &v : taskModels) {
         const auto task = v.toObject(); const auto id = str(task, "task_id"), group = foldedGroup(task);
         QPushButton *card = cards.value(id, nullptr);
         if (!group.isEmpty() && groupCards.contains(group) && !placed.contains(group)) { placed.insert(group); card = groupCards.value(group); }
-        if (card) { cardLayout->addWidget(card, index / columns, index % columns, Qt::AlignTop); ++index; }
+        if (card) { cardLayout->addWidget(card, 0, index, Qt::AlignTop); ++index; }
     }
 }
 bool Workbench::eventFilter(QObject *watched, QEvent *event) {
@@ -532,15 +532,18 @@ bool Workbench::eventFilter(QObject *watched, QEvent *event) {
     return QWidget::eventFilter(watched, event);
 }
 void Workbench::adaptPanels() {
-    const int width = cardScroll->viewport()->width(); const bool nextCompact = compact ? width < 760 : width < 720;
+    const int width = cardScroll->viewport()->width(); const bool nextCompact = compact ? width < 820 : width < 780;
+    agentToggle->setMaximumWidth(nextCompact ? 44 : QWIDGETSIZE_MAX);
+    agentToggle->setMinimumWidth(nextCompact ? 44 : 0);
+    agentToggle->setText(nextCompact ? QString() : (agentPane->isHidden() ? "展开 Agent 栏" : "收起 Agent 栏"));
     if (compact == nextCompact) return;
     compact = nextCompact;
     if (compact) {
-        lowerTabs->addTab(relationPane, "任务关系"); lowerTabs->addTab(inspectorPane, "当前任务");
+        lowerTabs->addTab(relationPane, "执行活动"); lowerTabs->addTab(inspectorPane, "当前任务");
         lowerModes->setCurrentWidget(lowerTabs); dependency->setMinimumHeight(150);
     } else {
         lowerTabs->removeTab(1); lowerTabs->removeTab(0);
-        lowerSplit->addWidget(relationPane); lowerSplit->addWidget(inspectorPane); lowerSplit->setSizes({360, 400});
+        lowerSplit->addWidget(relationPane); lowerSplit->addWidget(inspectorPane); lowerSplit->setSizes({600, 290});
         lowerModes->setCurrentWidget(lowerSplit); dependency->setMinimumHeight(175);
     }
     renderCards();
@@ -573,7 +576,7 @@ void Workbench::selectTask(const QString &id, bool reveal) {
     renderSelection(); selectedVersion = QJsonDocument(tasksById.value(id)).toJson(QJsonDocument::Compact); if (taskSelected) taskSelected(id);
 }
 void Workbench::renderSelection() {
-    const auto t = tasksById.value(selectedId); selectionTitle->setText(t.isEmpty() ? "选择任务以查看详情" : str(t, "title"));
+    const auto t = tasksById.value(selectedId); selectionMeta->setText(t.isEmpty() ? QString() : statusName(str(t, "status")) + "  ·  " + str(t, "executor").section(':', 0, 0).toUpper() + "  ·  " + shortSession(str(t, "native_session_id"))); selectionTitle->setText(t.isEmpty() ? "选择任务以查看详情" : str(t, "title"));
     lowerModes->setVisible(foldedGroup(t).isEmpty());
     QSet<QString> path;
     QString ancestor = "task:" + (str(t, "worker_id").isEmpty() ? str(t, "controller_id") : str(t, "worker_id")) + ":" + selectedId;
@@ -585,11 +588,11 @@ void Workbench::renderSelection() {
         it.value()->setBackground(0, it.key() == str(t, "worker_id") ? QBrush(QColor(Theme::selected)) : QBrush(Qt::NoBrush));
     }
     dependency->setGraph(taskModels, edgeModels, selectedId);
-    if (t.isEmpty()) { description->setPlainText("选择任务窗格或 Agent；上下游关系与交付详情会同步显示。"); return; }
+    if (t.isEmpty()) { description->setPlainText("选择任务或 Agent，查看执行记录和任务摘要。"); renderTimeline(); return; }
     QString body = "<p><b>" + statusName(str(t, "status")).toHtmlEscaped() + "</b> · " + str(t.value("phase").toObject(), "label").toHtmlEscaped() + "</p>";
-    body += "<p>主控：" + str(t, "controller_label").toHtmlEscaped() + "<br>执行器：" + str(t, "executor").toHtmlEscaped()
-        + "<br>执行父会话：" + (str(t, "native_parent_session_id").isEmpty() ? QString("未记录") : str(t, "native_parent_session_id").toHtmlEscaped())
-        + "<br>子会话：" + (str(t, "native_session_id").isEmpty() ? QString("未记录") : str(t, "native_session_id").toHtmlEscaped())
+    const QString routing = "<p>主控：" + str(t, "controller_label").toHtmlEscaped() + "<br>执行器：" + str(t, "executor").toHtmlEscaped()
+        + "<br>执行父会话：" + (str(t, "native_parent_session_id").isEmpty() ? QString("未记录") : shortSession(str(t, "native_parent_session_id")).toHtmlEscaped())
+        + "<br>子会话：" + (str(t, "native_session_id").isEmpty() ? QString("未记录") : shortSession(str(t, "native_session_id")).toHtmlEscaped())
         + "<br>执行尝试：" + QString::number(t.value("attempt_count").toInt()) + " 次</p>";
     if (!t.value("blocked_reason").isNull()) body += "<p><b>阻塞原因：</b>" + str(t, "blocked_reason").toHtmlEscaped() + "</p>";
     for (const auto &direction : {QString("upstream"), QString("downstream")}) {
@@ -607,15 +610,73 @@ void Workbench::renderSelection() {
         const auto criteria = loadedDetail.value("task").toObject().value("acceptance_criteria").toArray();
         if (!criteria.isEmpty()) { body += "<p><b>验收条件</b><br>"; for (const auto &c : criteria) body += c.toString().toHtmlEscaped() + "<br>"; body += "</p>"; }
     }
+    body += routing;
     const int scroll = description->verticalScrollBar()->value();
     description->setHtml("<html><style>body{color:#f0f0f0;}a{color:#69b1ff;}p{margin-top:4px;margin-bottom:10px;}</style><body>" + body + "</body></html>");
-    description->verticalScrollBar()->setValue(scroll);
+    description->verticalScrollBar()->setValue(scroll); renderTimeline();
 }
 void Workbench::setTaskDetail(const QJsonObject &value) {
     if (str(value.value("task").toObject(), "task_id") != selectedId) return;
     loadedDetail = value;
     const auto snapshot = json(value); if (raw->toPlainText() != snapshot) { const int scroll = raw->verticalScrollBar()->value(); raw->setPlainText(snapshot); raw->verticalScrollBar()->setValue(scroll); }
     renderSelection();
+}
+
+void Workbench::renderTimeline() {
+    const auto task = tasksById.value(selectedId);
+    const auto detail = str(loadedDetail.value("task").toObject(), "task_id") == selectedId ? loadedDetail : QJsonObject{};
+    const auto signature = QJsonDocument(QJsonObject{{"task", task}, {"detail", detail}}).toJson(QJsonDocument::Compact);
+    if (signature == timelineSignature) return;
+    timelineSignature = signature;
+    const int scroll = timelineHost->property("taskId").toString() == selectedId ? timelineScroll->verticalScrollBar()->value() : 0;
+    timelineHost->setProperty("taskId", selectedId);
+    while (auto *item = timelineLayout->takeAt(0)) { delete item->widget(); delete item; }
+    auto timestamp = [](const QJsonValue &value) {
+        QDateTime time;
+        if (value.isDouble()) time = QDateTime::fromSecsSinceEpoch(qint64(value.toDouble()));
+        else { time = QDateTime::fromString(value.toString(), Qt::ISODateWithMs); if (!time.isValid()) time = QDateTime::fromString(value.toString(), Qt::ISODate); }
+        return time.isValid() ? time.toLocalTime().toString("MM-dd HH:mm") : QString("时间未记录");
+    };
+    auto event = [this, &timestamp](const QString &title, const QString &text, const QJsonValue &time, bool completed) {
+        auto *row = new QWidget; row->setObjectName("timelineEvent"); auto *layout = new QHBoxLayout(row);
+        layout->setContentsMargins(8, 18, 10, 18); layout->setSpacing(14);
+        auto *icon = new QLabel; icon->setFixedSize(20, 20); icon->setPixmap(Theme::icon(completed ? "check-circle" : "clock-circle").pixmap(16, 16)); layout->addWidget(icon, 0, Qt::AlignTop);
+        auto *body = new QVBoxLayout; body->setSpacing(8);
+        auto *head = new QHBoxLayout; head->addWidget(label(title, "timelineHeading"), 1); head->addWidget(label(timestamp(time), "muted")); body->addLayout(head);
+        auto *content = label(text, "muted"); content->setWordWrap(true); content->setTextInteractionFlags(Qt::TextSelectableByMouse); body->addWidget(content);
+        layout->addLayout(body, 1); timelineLayout->addWidget(row);
+    };
+    if (task.isEmpty()) {
+        event("暂无执行记录", "选择左侧任务，查看实际计划、派发、交付与主控验收记录。", {}, false);
+    } else {
+        event("计划", "已记录任务目标与验收条件。", detail.value("task").toObject().value("created_at").isString() ? detail.value("task").toObject().value("created_at") : task.value("created_at"), true);
+        if (detail.isEmpty()) {
+            event("读取执行记录", "正在读取所选任务的尝试、交付和验收；当前状态：" + statusName(str(task, "status")), {}, false);
+        } else {
+            for (const auto &value : detail.value("attempts").toArray()) {
+                const auto attempt = value.toObject();
+                event(QString("派发 · 尝试 %1").arg(attempt.value("seq").toInt()),
+                    str(attempt, "executor_ref") + " · " + statusName(str(attempt, "status")), attempt.value("created_at"), true);
+            }
+            const auto runtime = detail.value("runtime").toObject();
+            if (!detail.value("attempts").toArray().isEmpty()) {
+                QString text = "最近观测：" + statusName(str(task, "status"));
+                if (runtime.contains("native_tool_calls")) text += QString(" · %1 次工具调用").arg(runtime.value("native_tool_calls").toInt());
+                if (runtime.contains("drained")) text += runtime.value("drained").toBool() ? " · 原生执行已排空" : " · 尚未确认排空";
+                event("原生执行", text, runtime.value("native_progress").toObject().value("last_event_at"), runtime.value("drained").toBool());
+            }
+            const auto delivery = detail.value("delivery").toObject();
+            if (!delivery.isEmpty()) event("交付", str(delivery, "summary"), delivery.value("created_at"), true);
+            for (const auto &value : detail.value("reviews").toArray()) {
+                const auto review = value.toObject(); const auto status = str(review, "status");
+                event("主控验收", (status == "accepted" || status == "accept" || status == "passed" ? QString("验收通过") : statusName(status))
+                    + " · " + str(review, "reviewer_ref"), review.value("updated_at"), status == "accepted" || status == "accept" || status == "passed");
+            }
+            if (detail.value("attempts").toArray().isEmpty()) event("等待派发", str(task.value("phase").toObject(), "label"), {}, false);
+        }
+    }
+    auto *note = label("时间来自账本或原生事件；缺失时间不推测。工具明细与完整会话 ID 可在原始记录中查看。", "muted"); note->setWordWrap(true);
+    timelineLayout->addWidget(note); timelineLayout->addStretch(); timelineScroll->verticalScrollBar()->setValue(scroll);
 }
 QJsonObject Workbench::inspectInteractions() {
     const QString original = selectedId;
@@ -638,12 +699,21 @@ QJsonObject Workbench::inspectInteractions() {
             agents->setCurrentItem(agentRows.value(id)); agentFilter = cards.size() == agentRows.value(id)->data(0, Qt::UserRole + 1).toList().size(); break;
         }
     }
+    bool treeSearch = true;
+    if (agents->topLevelItemCount()) {
+        agentSearch->setText("__no_matching_agent__");
+        for (int i = 0; i < agents->topLevelItemCount(); ++i) treeSearch &= agents->topLevelItem(i)->isHidden();
+        agentSearch->clear();
+        for (int i = 0; i < agents->topLevelItemCount(); ++i) treeSearch &= !agents->topLevelItem(i)->isHidden();
+    }
     resetScope(); search->setText("__no_matching_task__"); const bool emptyFilter = cards.isEmpty() && !empty->isHidden(); search->clear();
     if (!original.isEmpty()) selectTask(original, true);
     const auto before = selectedId; setState(state); const bool retained = selectedId == before;
     bool graphClick = true;
     const auto neighbors = tasksById.value(original).value("upstream").toArray();
     if (!neighbors.isEmpty()) {
+        const int previousTab = activityTabs->currentIndex(); activityTabs->setCurrentIndex(1);
+        QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents); dependency->fit();
         const auto neighbor = neighbors.first().toString();
         for (auto *node : dependency->scene()->items()) {
             if (node->data(1) != "node" || node->data(0).toString() != neighbor) continue;
@@ -654,6 +724,7 @@ QJsonObject Workbench::inspectInteractions() {
             graphClick = selectedId == neighbor; break;
         }
         selectTask(original, true);
+        activityTabs->setCurrentIndex(previousTab);
     }
     cardLayout->activate(); QCoreApplication::sendPostedEvents(nullptr, QEvent::LayoutRequest);
     if (cards.contains(original)) cardScroll->ensureWidgetVisible(cards.value(original), 10, 10);
@@ -681,7 +752,12 @@ QJsonObject Workbench::inspectInteractions() {
         {"graph_click_ok", graphClick}, {"card_overlap_free", noOverlap}, {"card_content_fits", contentFits}, {"compact", compact},
         {"agent_collapse_ok", collapseOk}, {"agent_tree_links", parentLinks},
         {"agent_tree_default_expanded", allExpanded}, {"agent_tree_lines_preserved", !agents->itemsExpandable() && !agents->expandsOnDoubleClick()},
-        {"single_line_names_ok", namesElide}, {"elided_name_count", elidedNames}};
+        {"single_line_names_ok", namesElide}, {"elided_name_count", elidedNames},
+        {"compact_task_switcher", cardScroll->height() <= 120},
+        {"timeline_selected_task_matches", timelineHost->property("taskId").toString() == selectedId},
+        {"activity_tabs_available", activityTabs->count() == 3}, {"agent_tree_search_ok", treeSearch},
+        {"selected_task_in_switcher_view", !cards.contains(original) || cardScroll->viewport()->rect().intersects(
+            QRect(cards.value(original)->mapTo(cardScroll->viewport(), QPoint()), cards.value(original)->size()))}};
 }
 
 QJsonObject Workbench::inspectHierarchy(const QString &captureDirectory) {
@@ -693,15 +769,18 @@ QJsonObject Workbench::inspectHierarchy(const QString &captureDirectory) {
     auto doubleClickFold = [this, &settle, &singleClickFilters, &doubleClickOnce](const QString &id) {
         auto *row = agentRows.value(id, nullptr); if (!row) return;
         agents->scrollToItem(row); settle();
+        row = agentRows.value(id, nullptr); if (!row) { doubleClickOnce = false; return; }
         const QPointF point = agents->visualItemRect(row).center();
         const bool expanded = row->isExpanded();
         QMouseEvent press(QEvent::MouseButtonPress, point, point, Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
         QMouseEvent release(QEvent::MouseButtonRelease, point, point, Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
         QApplication::sendEvent(agents->viewport(), &press); QApplication::sendEvent(agents->viewport(), &release);
-        singleClickFilters &= scopeId == id && row->isExpanded() == expanded;
+        row = agentRows.value(id, nullptr);
+        singleClickFilters &= scopeId == id && row && row->isExpanded() == expanded;
         QMouseEvent doubleClick(QEvent::MouseButtonDblClick, point, point, Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
         QApplication::sendEvent(agents->viewport(), &doubleClick); QApplication::sendEvent(agents->viewport(), &release); settle();
-        doubleClickOnce &= row->isExpanded() != expanded;
+        row = agentRows.value(id, nullptr);
+        doubleClickOnce &= row && row->isExpanded() != expanded;
     };
     auto capture = [this, &settle, &captureDirectory](const QString &name) { settle(); window()->grab().save(captureDirectory + "/" + name + ".png"); };
     auto tasksHidden = [this]() {

@@ -6,6 +6,8 @@
 #include "workbench.h"
 #include "theme.h"
 #include "windowchrome.h"
+#include "migrationview.h"
+#include "connectionview.h"
 
 extern "C" {
 void *bridge_open(const char *, const char *, const char *, char **);
@@ -29,6 +31,7 @@ static QString statusText(const QString &s) {
 }
 
 class Window : public ChromeWindow {
+    static constexpr int PageWorkbench = 0, PageMigration = 1, PageRequirements = 2, PageDependencies = 3, PageApprovals = 4, PageSettings = 5;
     Runtime runtime;
     QListWidget *navigation = new QListWidget;
     QWidget *rail = new QWidget;
@@ -41,6 +44,12 @@ class Window : public ChromeWindow {
     QTreeWidget *requirements = new QTreeWidget, *edges = new QTreeWidget, *approvals = new QTreeWidget;
     QPlainTextEdit *approvalDetail = new QPlainTextEdit, *settings = new QPlainTextEdit;
     Workbench *workbench = new Workbench;
+    MigrationView *migration = new MigrationView;
+    ConnectionView *connections = new ConnectionView;
+    QSplitter *approvalSplit = new QSplitter(Qt::Vertical);
+    QLabel *approvalEmpty = new QLabel("暂无待审批请求\n\n新的原生权限请求到达后会显示在这里。\n若 DSH 正在等待但这里没有请求，请到连接与设置检查插件状态。");
+    QWidget *approvalActions = new QWidget;
+    QString smokeTransferSource;
     QPushButton *allow = new QPushButton("仅允许这一次"), *reject = new QPushButton("拒绝请求");
     QPushButton *restartButton = new QPushButton("重启 Conductor 服务");
     QPushButton *reloadButton = new QPushButton("一键重启");
@@ -51,6 +60,7 @@ class Window : public ChromeWindow {
     QJsonArray approvalItems;
     QString selectedTask, selectedApproval, displayedApproval, smokeOutput;
     bool loading = false, deciding = false, captured = false;
+    bool inspectingSmoke = false;
     bool restarting = false, smokeRestart = false, restartTestStarted = false, restartSmokeRecorded = false;
     bool smokeReload = false, reloadTestStarted = false, reloadSmokeRecorded = false;
     int outstanding = 0;
@@ -136,25 +146,12 @@ class Window : public ChromeWindow {
     }
 
     QIcon railIcon(const QString &name) const {
-        QFile file(":/icons/" + name + ".svg"); file.open(QIODevice::ReadOnly);
-        auto svgData = file.readAll(); svgData.replace("<svg ", "<svg fill=\"#f0f0f0\" ");
-        svgData.replace("currentColor", Theme::text);
-        QSvgRenderer renderer(svgData);
-        QIcon icon;
-        for (const qreal dpi : {1.0, 1.25, 1.5, 2.0, 2.5, 3.0}) {
-            const int pixels = qRound(Theme::navigationIconSize * dpi);
-            QPixmap pixmap(pixels, pixels); pixmap.setDevicePixelRatio(dpi); pixmap.fill(Qt::transparent);
-            QPainter painter(&pixmap);
-            // QPixmap dimensions are physical pixels; SVG bounds must be logical.
-            renderer.render(&painter, QRectF(0, 0, Theme::navigationIconSize, Theme::navigationIconSize));
-            painter.end(); icon.addPixmap(pixmap);
-        }
-        return icon;
+        return Theme::icon(name);
     }
     QJsonObject inspectIcons() const {
         bool complete = true, sized = true;
         QJsonArray samples;
-        for (const auto &name : {"appstore", "profile", "apartment", "safety-certificate", "setting", "menu-fold", "menu-unfold"}) {
+        for (const auto &name : {"appstore", "profile", "apartment", "safety-certificate", "setting", "menu-fold", "menu-unfold", "swap", "clock-circle", "check-circle"}) {
             const auto icon = railIcon(name);
             for (const qreal dpi : {1.0, 1.25, 1.5, 2.0}) {
                 const auto pixmap = icon.pixmap(QSize(Theme::navigationIconSize, Theme::navigationIconSize), dpi);
@@ -208,37 +205,42 @@ class Window : public ChromeWindow {
         });
         const auto handle = runtime;
         watcher->setFuture(QtConcurrent::run([handle, method, path, body]() {
-            const auto json = body.isEmpty() ? QByteArray() : QJsonDocument(body).toJson(QJsonDocument::Compact);
+            const auto json = body.isEmpty() && method == "GET" ? QByteArray() : QJsonDocument(body).toJson(QJsonDocument::Compact);
             char *value = bridge_request(handle.get(), method.constData(), path.constData(), json.constData());
             const QByteArray result(value); bridge_free(value); return result;
         }));
     }
     void refresh() {
-        if (loading || restarting) return;
+        if (loading || restarting || inspectingSmoke) return;
         loading = true;
         request("GET", "/api/state", {}, [this](const QJsonObject &state) {
             loading = false;
-            if (state.contains("error")) { connection->setText("连接异常 · " + state.value("message").toString(state.value("error").toString())); return; }
+            if (inspectingSmoke) return;
+            if (state.contains("error")) {
+                const auto reason = state.value("message").toString(state.value("error").toString());
+                connection->setText("连接异常 · " + reason); connections->unavailable(reason); return;
+            }
             currentState = state;
+            connections->updateState(state.value("connections").toObject());
             const auto clock = QTime::currentTime().toString("HH:mm:ss");
             connection->setText(reloadNote.isEmpty() ? "已连接  ·  " + clock : reloadNote + "  ·  " + clock);
             if (reloadNote.isEmpty() && !restartReceipt.isEmpty()) restartStatus->setText("重启完成 · 已恢复连接与任务记录");
             const auto graph = state.value("graph").toObject();
             const auto taskItems = graph.value("tasks").toArray();
-            int active = 0, attention = 0, accepted = 0, pending = 0;
+            int active = 0, attention = 0, accepted = 0, pending = 0, cancelled = 0;
             for (const auto &t : taskItems) {
                 const auto s = t.toObject().value("status").toString();
                 if (QStringList{"running", "dispatched", "cancelling"}.contains(s)) ++active;
                 if (QStringList{"blocked", "failed", "completed", "in_review", "rework"}.contains(s)) ++attention;
-                if (s == "accepted") ++accepted;
+                if (s == "accepted") ++accepted; if (s == "cancelled") ++cancelled;
             }
             approvalItems = state.value("approvals").toArray();
             for (const auto &a : approvalItems) if (a.toObject().value("status") == "pending") ++pending;
-            summary->setText(QString("%1 个任务     %2 个执行中     %3 个需关注     %4 个已验收     %5 个待审批").arg(taskItems.size()).arg(active).arg(attention).arg(accepted).arg(pending));
+            summary->setText(QString("%1 任务 · %2 执行中 · %3 需关注 · %4 验收 · %5 取消 · %6 审批").arg(taskItems.size()).arg(active).arg(attention).arg(accepted).arg(cancelled).arg(pending));
             const QString approvalLabel = QString("审批收件箱%1").arg(pending ? QString(" · %1").arg(pending) : "");
-            navigation->item(3)->setData(Qt::UserRole, approvalLabel);
-            navigation->item(3)->setData(Qt::AccessibleTextRole, approvalLabel); navigation->item(3)->setToolTip(approvalLabel);
-            if (!railCollapsed) navigation->item(3)->setText(approvalLabel);
+            navigation->item(PageApprovals)->setData(Qt::UserRole, approvalLabel);
+            navigation->item(PageApprovals)->setData(Qt::AccessibleTextRole, approvalLabel); navigation->item(PageApprovals)->setToolTip(approvalLabel);
+            if (!railCollapsed) navigation->item(PageApprovals)->setText(approvalLabel);
             workbench->setState(state);
             requirements->clear();
             for (const auto &r : graph.value("requirements").toArray()) {
@@ -278,7 +280,7 @@ class Window : public ChromeWindow {
                 receipt.insert("backend_pid_matches_service", receipt.value("pid") == state.value("service").toObject().value("pid"));
                 QDir().mkpath(smokeOutput); QFile result(smokeOutput + "/restart.json"); result.open(QIODevice::WriteOnly);
                 result.write(QJsonDocument(receipt).toJson());
-                const int previousPage = navigation->currentRow(); navigation->setCurrentRow(4);
+                const int previousPage = navigation->currentRow(); navigation->setCurrentRow(PageSettings);
                 QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents); grab().save(smokeOutput + "/restart-settings.png");
                 navigation->setCurrentRow(previousPage);
             }
@@ -298,6 +300,8 @@ class Window : public ChromeWindow {
             if (!smokeOutput.isEmpty() && !captured) {
                 captured = true;
                 QTimer::singleShot(300, this, [this]() {
+                    // Synchronous fixture checks pump Qt events; do not replace their synthetic tree mid-check.
+                    QScopedValueRollback<bool> inspection(inspectingSmoke, true);
                     QDir().mkpath(smokeOutput); grab().save(smokeOutput + "/tasks.png");
                     auto checks = workbench->inspectInteractions();
                     const auto hierarchy = workbench->inspectHierarchy(smokeOutput);
@@ -308,17 +312,17 @@ class Window : public ChromeWindow {
                     QFile iconsResult(smokeOutput + "/icons.json"); iconsResult.open(QIODevice::WriteOnly);
                     iconsResult.write(QJsonDocument(iconChecks).toJson());
                     railToggle->click(); QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
-                    const bool collapsed = railCollapsed && rail->width() == 64 && navigation->item(3)->text().isEmpty();
+                    const bool collapsed = railCollapsed && rail->width() == 64 && navigation->item(PageApprovals)->text().isEmpty();
                     navigation->setCurrentRow(1); const bool navigable = pages->currentIndex() == 1; navigation->setCurrentRow(0);
                     grab().save(smokeOutput + "/navigation-collapsed.png");
                     workbench->toggleAgents(); QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
                     grab().save(smokeOutput + "/both-collapsed.png");
                     workbench->toggleAgents(); railToggle->click(); QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
-                    checks.insert("navigation_collapse_ok", collapsed && navigable && !railCollapsed && rail->width() == 176 && !navigation->item(3)->text().isEmpty());
+                    checks.insert("navigation_collapse_ok", collapsed && navigable && !railCollapsed && rail->width() == 176 && !navigation->item(PageApprovals)->text().isEmpty());
                     QFile workbenchResult(smokeOutput + "/workbench.json"); workbenchResult.open(QIODevice::WriteOnly);
                     workbenchResult.write(QJsonDocument(checks).toJson());
                     grab().save(smokeOutput + "/workbench.png");
-                    navigation->setCurrentRow(3);
+                    navigation->setCurrentRow(PageApprovals);
                     if (approvals->topLevelItemCount()) approvals->setCurrentItem(approvals->topLevelItem(0));
                     QTimer::singleShot(250, this, [this]() {
                         grab().save(smokeOutput + "/approvals.png");
@@ -331,7 +335,24 @@ class Window : public ChromeWindow {
                             QFile chromeResult(smokeOutput + "/chrome.json"); chromeResult.open(QIODevice::WriteOnly);
                             chromeResult.write(QJsonDocument(checks).toJson());
                             navigation->setCurrentRow(0);
-                            QTimer::singleShot(100, this, [this]() { grab().save(smokeOutput + "/chrome-restored.png"); });
+                            QTimer::singleShot(100, this, [this]() {
+                                grab().save(smokeOutput + "/chrome-restored.png");
+                                navigation->setCurrentRow(PageSettings);
+                                connections->runSmoke([this](const QJsonObject &result) {
+                                    QFile file(smokeOutput + "/connections.json"); file.open(QIODevice::WriteOnly); file.write(QJsonDocument(result).toJson());
+                                    QTimer::singleShot(100, this, [this]() {
+                                        const int previous = navigation->currentRow(); navigation->setCurrentRow(PageSettings);
+                                        grab().save(smokeOutput + "/connections.png"); navigation->setCurrentRow(previous);
+                                    });
+                                });
+                                if (!smokeTransferSource.isEmpty()) {
+                                    navigation->setCurrentRow(PageMigration);
+                                    migration->runSmoke(smokeTransferSource, [this](const QJsonObject &result) {
+                                        QFile file(smokeOutput + "/migration.json"); file.open(QIODevice::WriteOnly); file.write(QJsonDocument(result).toJson());
+                                        QTimer::singleShot(100, this, [this]() { grab().save(smokeOutput + "/migration.png"); });
+                                    });
+                                }
+                            });
                         });
                     });
                 });
@@ -349,6 +370,7 @@ class Window : public ChromeWindow {
         return {};
     }
     void showApproval() {
+        const bool hasItems = !approvalItems.isEmpty(); approvalEmpty->setVisible(!hasItems); approvalSplit->setVisible(hasItems); approvalActions->setVisible(hasItems);
         restartButton->setEnabled(!deciding && !restarting);
         reloadButton->setEnabled(!deciding && !restarting);
         const auto item = selectedRequest();
@@ -394,7 +416,8 @@ class Window : public ChromeWindow {
             });
     }
 public:
-    Window(Runtime handle, const QString &smoke, bool restartSmoke = false, bool reloadSmoke = false) : runtime(std::move(handle)), smokeOutput(smoke), smokeRestart(restartSmoke), smokeReload(reloadSmoke) {
+    Window(Runtime handle, const QString &smoke, bool restartSmoke = false, bool reloadSmoke = false, const QString &transferSource = {}) : runtime(std::move(handle)), smokeOutput(smoke), smokeRestart(restartSmoke), smokeReload(reloadSmoke) {
+        smokeTransferSource = transferSource;
         setWindowTitle("Conductor · Agent Bridge"); setMinimumSize(960, 640);
         const auto available = QGuiApplication::primaryScreen()->availableGeometry().size();
         resize(qMin(1500, available.width() - 60), qMin(940, available.height() - 60));
@@ -403,8 +426,8 @@ public:
         rail->setObjectName("rail"); rail->setFixedWidth(176); auto *railLayout = new QVBoxLayout(rail); railLayout->setContentsMargins(10, 12, 10, 10);
         brand->setObjectName("brand"); brand->setAlignment(Qt::AlignCenter); railLayout->addWidget(brand); addTitleDragWidget(brand);
         subtitle->setObjectName("muted"); subtitle->setAlignment(Qt::AlignCenter); railLayout->addWidget(subtitle); addTitleDragWidget(subtitle);
-        navigation->addItems({"任务工作台", "需求追踪", "依赖关系", "审批收件箱", "连接与设置"});
-        const QString icons[]{"appstore", "profile", "apartment", "safety-certificate", "setting"};
+        navigation->addItems({"工作台", "会话迁移", "需求追踪", "依赖关系", "审批收件箱", "连接与设置"});
+        const QString icons[]{"appstore", "swap", "profile", "apartment", "safety-certificate", "setting"};
         for (int i = 0; i < navigation->count(); ++i) {
             auto *item = navigation->item(i); item->setSizeHint(QSize(44, 46)); item->setData(Qt::UserRole, item->text());
             item->setData(Qt::AccessibleTextRole, item->text()); item->setToolTip(item->text()); item->setIcon(railIcon(icons[i]));
@@ -419,20 +442,21 @@ public:
         railLayout->addWidget(railToggle); connect(railToggle, &QToolButton::clicked, this, [this]() { toggleNavigation(); });
         auto *toggle = new QShortcut(QKeySequence("Ctrl+B"), this); connect(toggle, &QShortcut::activated, this, [this]() { toggleNavigation(); });
         layout->addWidget(rail);
-        auto *content = new QWidget; auto *contentLayout = new QVBoxLayout(content); contentLayout->setContentsMargins(20, 8, 4, 0); contentLayout->setSpacing(8);
-        auto *title = new QLabel("任务工作台"); title->setObjectName("title"); contentLayout->addWidget(createCaptionBar(title));
+        auto *content = new QWidget; auto *contentLayout = new QVBoxLayout(content); contentLayout->setContentsMargins(20, 8, 4, 0); contentLayout->setSpacing(6);
+        auto *title = new QLabel("任务工作台"); title->setObjectName("pageTitle"); contentLayout->addWidget(createCaptionBar(title));
         config->setTextInteractionFlags(Qt::TextSelectableByMouse); config->setObjectName("muted"); contentLayout->addWidget(config);
-        summary->setObjectName("summary"); summary->setWordWrap(true); contentLayout->addWidget(summary);
-        pages->addWidget(workbench);
+        summary->setObjectName("summary"); summary->setWordWrap(true);
+        pages->addWidget(workbench); pages->addWidget(migration);
+        migration->request = [this](QByteArray route, QJsonObject body, std::function<void(QJsonObject)> done) { request("POST", route, body, done); };
         table(requirements, {"需求", "状态", "需求 ID"})->setColumnWidth(0, 400); pages->addWidget(requirements);
         table(edges, {"上游任务", "关系", "下游任务"})->setColumnWidth(0, 350); edges->setColumnWidth(1, 100); pages->addWidget(edges);
         auto *approvalPage = new QWidget; auto *approvalLayout = new QVBoxLayout(approvalPage); approvalLayout->setContentsMargins(0, 0, 0, 0);
         auto *notice = new QLabel("请求发往任务所属的主控聊天；两个入口共享同一次决定。请先检查完整动作与执行目录。"); notice->setWordWrap(true); approvalLayout->addWidget(notice);
-        auto *approvalSplit = new QSplitter(Qt::Vertical);
+        approvalEmpty->setObjectName("emptyState"); approvalEmpty->setAlignment(Qt::AlignCenter); approvalEmpty->setWordWrap(true); approvalLayout->addWidget(approvalEmpty, 1);
         table(approvals, {"状态", "工具", "任务", "父聊天"}); approvals->setColumnWidth(0, 210); approvals->setColumnWidth(1, 90); approvals->setColumnWidth(2, 200);
         approvalSplit->addWidget(approvals); approvalSplit->addWidget(reader(approvalDetail)); approvalSplit->setSizes({220, 320}); approvalLayout->addWidget(approvalSplit);
-        auto *actions = new QHBoxLayout; actions->addStretch(); reject->setMinimumHeight(42); allow->setMinimumHeight(42); allow->setObjectName("primary");
-        actions->addWidget(reject); actions->addWidget(allow); approvalLayout->addLayout(actions); pages->addWidget(approvalPage);
+        auto *actions = new QHBoxLayout(approvalActions); actions->setContentsMargins(0, 0, 0, 0); actions->addStretch(); reject->setMinimumHeight(42); allow->setMinimumHeight(42); allow->setObjectName("primary");
+        actions->addWidget(reject); actions->addWidget(allow); approvalLayout->addWidget(approvalActions); pages->addWidget(approvalPage);
         auto *settingsPage = new QWidget; auto *settingsLayout = new QVBoxLayout(settingsPage); settingsLayout->setContentsMargins(0, 0, 0, 0);
         auto *restartHelp = new QLabel("「重启 Conductor 服务」更换桌面后端，并通知当前项目已接入的 MCP 更换工作进程。底部「一键重启」还会更新已注册的 Cursor、Codex 配置代次，让宿主重新拉起 Conductor MCP。原生任务继续执行，任务记录和审批保留。"); restartHelp->setWordWrap(true);
         restartStatus->setWordWrap(true); restartStatus->setObjectName("muted");
@@ -440,8 +464,10 @@ public:
         restartButton->setAccessibleName("重启 Conductor 服务");
         auto *restartRow = new QHBoxLayout; restartRow->addWidget(restartButton); restartRow->addWidget(restartStatus, 1);
         settingsLayout->addWidget(restartHelp); settingsLayout->addLayout(restartRow); settingsLayout->addWidget(reader(settings), 1);
-        pages->addWidget(settingsPage); contentLayout->addWidget(pages, 1);
-        auto *bottom = new QHBoxLayout; connection->setObjectName("muted"); connection->setWordWrap(true); bottom->addWidget(connection, 1);
+        connections->request = [this](QByteArray method, QByteArray route, QJsonObject body, std::function<void(QJsonObject)> done) { request(method, route, body, done); };
+        auto *settingsTabs = new QTabWidget; settingsTabs->addTab(connections, "连接状态"); settingsTabs->addTab(settingsPage, "运行与配置");
+        pages->addWidget(settingsTabs); contentLayout->addWidget(pages, 1);
+        auto *bottom = new QHBoxLayout; connection->setObjectName("muted"); connection->setWordWrap(true); bottom->addWidget(summary, 1); bottom->addWidget(connection);
         reloadButton->setObjectName("reloadMcp"); reloadButton->setMinimumHeight(36);
         reloadButton->setAccessibleName("一键重启 Conductor 并重载 MCP");
         reloadButton->setToolTip("重启桌面服务，并让 Cursor / Codex 重新拉起 Conductor MCP");
@@ -469,6 +495,7 @@ int main(int argc, char **argv) {
     parser.addOption(QCommandLineOption(QStringList{"python"}, "Python executable", "path"));
     parser.addOption(QCommandLineOption(QStringList{"source"}, "Conductor source/import directory", "path"));
     parser.addOption(QCommandLineOption(QStringList{"smoke-output"}, "Capture loaded views", "path"));
+    parser.addOption(QCommandLineOption(QStringList{"smoke-transfer"}, "Exercise explicit synthetic transfer source in GUI smoke", "path"));
     parser.addOption(QCommandLineOption(QStringList{"smoke-restart"}, "Exercise service restart in the existing smoke run"));
     parser.addOption(QCommandLineOption(QStringList{"smoke-reload"}, "Exercise one-click Conductor and MCP reload"));
     parser.addOption(QCommandLineOption(QStringList{"smoke-close-ms"}, "Close only this GUI after milliseconds", "ms"));
@@ -480,7 +507,7 @@ int main(int argc, char **argv) {
     Runtime runtime(bridge_open(project.toUtf8().constData(), python.toUtf8().constData(), source.toUtf8().constData(), &error), bridge_close);
     if (!runtime) { const QString message = QString::fromUtf8(error); bridge_free(error); QMessageBox::critical(nullptr, "连接失败", message + "\n请查看 .conductor/desktop.stderr.log"); return 1; }
     Theme::apply(app);
-    Window window(runtime, parser.value("smoke-output"), parser.isSet("smoke-restart"), parser.isSet("smoke-reload"));
+    Window window(runtime, parser.value("smoke-output"), parser.isSet("smoke-restart"), parser.isSet("smoke-reload"), parser.value("smoke-transfer"));
     const auto requestedSize = parser.value("window-size").split('x');
     if (requestedSize.size() == 2 && requestedSize[0].toInt() >= 960 && requestedSize[1].toInt() >= 640)
         window.resize(requestedSize[0].toInt(), requestedSize[1].toInt());

@@ -6,6 +6,8 @@
 
 DSH 单插件整合的目标职责、模型目录与选择、原生审批、MCP 生命周期及新增接口草案见 [DSH_PLUGIN_SPEC.md](DSH_PLUGIN_SPEC.md)；草案中的新增协议不表示当前运行时已经支持。
 
+跨 Harness 会话转换的格式调查、当前离线交接包与原生恢复边界见 [SESSION_MIGRATION.md](SESSION_MIGRATION.md)；整体布局审视和迁移入口的视觉探索见 [UI_UX_REVIEW.md](UI_UX_REVIEW.md)。
+
 核心边界：
 
 - 先建立持久化 attempt 和运行占位，再发送；未知结果不自动重放。

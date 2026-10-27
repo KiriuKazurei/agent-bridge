@@ -1,6 +1,7 @@
 """Loopback HTTP read interface; uses the shared ledger and no external Agent."""
 import json
 import threading
+from pathlib import Path
 from urllib.request import Request, build_opener, ProxyHandler
 
 urlopen = build_opener(ProxyHandler({})).open
@@ -131,6 +132,213 @@ def test_workbench_empty_progress_and_cancelled_tasks(gateway):
     view = build_workbench(gateway, graph)
     assert view["progress"] == {"accepted": 0, "total": 2, "cancelled": 1}
     assert all(a["kind"] == "controller" for a in view["agents"])
+
+
+def test_desktop_session_transfer_is_human_only_and_binds_preview_to_export(gateway, tmp_path):
+    from tests.conftest import codex_session_rows as codex_rows, session_transcript as transcript
+    source = transcript(tmp_path, codex_rows())
+    before = source.read_bytes()
+    server, read_token, _ = create_server(gateway, desktop=True)
+    thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
+    base = f"http://127.0.0.1:{server.server_port}"
+    def call(route, data, token=None, **headers):
+        request = Request(base + route, data=json.dumps(data).encode(), headers={
+            "Authorization": "Bearer " + (token or server.human_token), "Content-Type": "application/json", **headers})
+        with urlopen(request, timeout=5) as response:
+            return json.load(response)
+    body = {"source_path": str(source), "target": "dsh", "harness": "auto"}
+    try:
+        for token in (read_token, server.plugin_token):
+            with pytest.raises(HTTPError) as caught:
+                call("/api/session-transfers/inspect", body, token)
+            assert caught.value.code == 403
+        with pytest.raises(HTTPError) as caught:
+            call("/api/session-transfers/inspect", body, Origin="http://attacker.example")
+        assert caught.value.code == 403
+        preview = call("/api/session-transfers/inspect", body)
+        assert preview["report"]["message_count"] == 4
+        assert preview["messages"][0]["text"] == "继续修复任务"
+        assert preview["report"]["native_resume_verified"] is False
+        export = {**body, "expected_sha256": preview["report"]["source"]["sha256"], "request_id": "gui-transfer-demo"}
+        result = call("/api/session-transfers/export", export)
+        assert call("/api/session-transfers/export", export) == result
+        directory = Path(result["output_path"])
+        assert directory.parent == gateway.ledger.root / "session-transfers"
+        assert (directory / "handoff.md").exists()
+        assert source.read_bytes() == before and gateway.ledger.list_tasks() == []
+        source.write_bytes(before + b'\n')
+        with pytest.raises(HTTPError) as caught:
+            call("/api/session-transfers/export", {**export, "request_id": "changed-source"})
+        assert caught.value.code == 409
+    finally:
+        server.shutdown(); thread.join(3); server.server_close()
+
+
+@pytest.mark.parametrize("presence, expected", [
+    ({"updated_at": 99, "sessions": [{"session_id": "parent"}]}, "connected"),
+    ({"updated_at": 80, "sessions": [{"session_id": "parent"}]}, "stale"),
+    ({"updated_at": 120, "sessions": []}, "clock_skew"),
+    ({"updated_at": "bad", "sessions": []}, "invalid"),
+    ({"updated_at": 99, "sessions": {}, "token": "private"}, "invalid"),
+    ({"updated_at": 0, "sessions": [], "stopping": True}, "stopping"),
+])
+def test_connection_snapshot_distinguishes_heartbeat_from_route_and_registration(gateway, presence, expected):
+    from conductor.connections import connection_snapshot
+    gateway.config.dsh_session_id = "parent"
+    gateway.config.dsh_provider = "p"; gateway.config.dsh_model = "m"
+    root = gateway.registry.desktop.root; root.mkdir(parents=True, exist_ok=True)
+    path = root / "presence.json"; path.write_text(json.dumps(presence), encoding="utf-8")
+    before = path.read_bytes()
+    result = connection_snapshot(gateway, now=100)
+    dsh = next(item for item in result["agents"] if item["id"] == "dsh:desktop")
+    assert dsh["status"] == expected
+    assert dsh["route"]["ready"] is (expected == "connected")
+    brains = [item for item in result["agents"] if item["kind"] == "controller"]
+    assert brains and all(item["status"] == "unverified" for item in brains)
+    assert "private" not in json.dumps(result)
+    assert path.read_bytes() == before and gateway.ledger.list_tasks() == []
+
+
+def test_connection_probe_requires_new_heartbeat_and_does_not_lock_passive_reads(gateway):
+    import time
+    from conductor.connections import connection_snapshot, probe_connection
+    gateway.config.dsh_session_id = "parent"
+    gateway.config.dsh_provider = "p"; gateway.config.dsh_model = "m"
+    root = gateway.registry.desktop.root; root.mkdir(parents=True, exist_ok=True)
+    path = root / "presence.json"
+    def publish(stamp, sessions=None, instance="plugin-a"):
+        temporary = root / "presence.tmp"
+        temporary.write_text(json.dumps({"updated_at": stamp, "plugin_instance_id": instance,
+            "sessions": sessions if sessions is not None else [{"session_id": "parent"}]}), encoding="utf-8")
+        temporary.replace(path)
+    publish(time.time())
+    assert probe_connection(gateway, timeout=0.08)["probe"]["outcome"] == "timeout"
+    def pulse():
+        time.sleep(0.06); publish(time.time())
+    publisher = threading.Thread(target=pulse); publisher.start()
+    result = probe_connection(gateway, timeout=0.5); publisher.join()
+    assert result["probe"]["outcome"] == "heartbeat_advanced"
+    assert result["probe"]["confirmed"] and result["probe"]["route_ready"]
+    publish(time.time(), sessions=[])
+    dsh = next(item for item in connection_snapshot(gateway)["agents"] if item["id"] == "dsh:desktop")
+    assert dsh["status"] == "connected" and dsh["route"]["status"] == "session_missing"
+    path.write_text('{', encoding="utf-8")
+    assert next(item for item in connection_snapshot(gateway)["agents"] if item["id"] == "dsh:desktop")["status"] == "invalid"
+    assert not list(root.glob('*.request.json')) and gateway.ledger.list_tasks() == []
+
+
+def test_connection_sessions_show_native_report_and_ledger_history_without_guessing_online(gateway):
+    import time
+    from conductor.connections import connection_snapshot
+    from tests.conftest import pending_native_approval
+    pending_native_approval(gateway)
+    attempt = gateway.ledger.latest_attempt('t1')
+    root = gateway.registry.desktop.root
+    (root / 'presence.json').write_text(json.dumps({'updated_at': time.time(), 'sessions': [
+        {'session_id': 'native-parent', 'cwd': str(gateway.context.project_path), 'state': 'idle', 'token': 'do-not-copy'}]}), encoding='utf-8')
+    result = connection_snapshot(gateway)
+    dsh = next(item for item in result['agents'] if item['id'] == 'dsh:desktop')
+    sessions = {item['session_id']: item for item in dsh['sessions']}
+    assert sessions['native-parent']['source'] == 'plugin_heartbeat'
+    assert sessions['native-parent']['cwd'] == str(gateway.context.project_path)
+    assert sessions['native-parent']['state'] == 'idle'
+    historical = sessions['session-native-test']
+    assert historical['source'] == 'ledger_history' and historical['connection_status'] == 'unverified'
+    assert historical['tasks'][0]['attempt_id'] == attempt['attempt_id']
+    assert 'do-not-copy' not in json.dumps(result)
+
+
+def test_connection_http_probe_is_human_only_and_passive_state_is_readable(gateway):
+    server, read_token, _ = create_server(gateway, desktop=True)
+    thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
+    base = f"http://127.0.0.1:{server.server_port}"
+    def call(method, route, token, **headers):
+        request = Request(base + route, method=method, data=b'{}' if method == 'POST' else None,
+            headers={"Authorization": "Bearer " + token, "Content-Type": "application/json", **headers})
+        with urlopen(request, timeout=5) as response: return json.load(response)
+    try:
+        snapshot = call('GET', '/api/connections', read_token)
+        assert next(item for item in snapshot['agents'] if item['id'] == 'dsh:desktop')['status'] == 'offline'
+        assert call('GET', '/api/state', read_token)['connections']['agents']
+        for token in (read_token, server.plugin_token):
+            with pytest.raises(HTTPError) as caught: call('POST', '/api/connections/probe', token)
+            assert caught.value.code == 403
+        with pytest.raises(HTTPError) as caught:
+            call('POST', '/api/connections/probe', server.human_token, Origin='http://attacker.example')
+        assert caught.value.code == 403
+        result = call('POST', '/api/connections/probe', server.human_token)
+        assert result['probe']['confirmed'] is False
+        assert result['probe']['outcome'] == 'unavailable'
+        assert gateway.ledger.list_tasks() == []
+        import time
+        root = gateway.registry.desktop.root; root.mkdir(parents=True, exist_ok=True)
+        (root / 'presence.json').write_text(json.dumps({'updated_at': time.time(), 'sessions': []}), encoding='utf-8')
+        pending = []
+        worker = threading.Thread(target=lambda: pending.append(call('POST', '/api/connections/probe', server.human_token)))
+        worker.start(); time.sleep(0.1)
+        began = time.monotonic()
+        assert call('GET', '/api/connections', read_token)['agents']
+        assert time.monotonic() - began < 1.0, 'active wait must not hold the panel observation lock'
+        worker.join(4)
+        assert pending and pending[0]['probe']['outcome'] == 'timeout'
+    finally:
+        server.shutdown(); thread.join(3); server.server_close()
+
+
+def test_controller_heartbeat_tracks_real_connection_activity_and_independent_instances(gateway):
+    import time
+    from conductor.controller_presence import ControllerPresence
+    from conductor.connections import connection_snapshot, probe_connection
+    first = ControllerPresence(); second = ControllerPresence()
+    try:
+        first.bind(gateway.context.public()); second.bind(gateway.context.public())
+        first.begin('conductor_describe')
+        row = next(item for item in connection_snapshot(gateway)['agents'] if item['kind'] == 'controller')
+        assert row['status'] == 'connected' and row['source'] == 'mcp_heartbeat'
+        assert row['sessions'][0]['bridge_activity'] == 'calling'
+        first.end(); first.close()
+        row = next(item for item in connection_snapshot(gateway)['agents'] if item['kind'] == 'controller')
+        assert row['status'] == 'connected'  # Closing one connection cannot hide the other one.
+        result = probe_connection(gateway, target='codex', session_id=gateway.context.session_id, timeout=1.5)
+        assert result['probe']['confirmed'] and result['probe']['method'] == 'observe_controller_heartbeat'
+    finally:
+        first.close(); second.close()
+    row = next(item for item in connection_snapshot(gateway)['agents'] if item['kind'] == 'controller')
+    assert row['status'] == 'offline'
+
+
+@pytest.mark.parametrize('terminal, age, expected', [(None, 1, 'working'), ('task_complete', 1, 'idle'),
+    ('turn_aborted', 1, 'aborted'), ('older_turn_complete', 1, 'working'), (None, 300, 'unknown')])
+def test_codex_native_running_state_is_scoped_read_only_and_does_not_infer_stale_execution(gateway, tmp_path, monkeypatch, terminal, age, expected):
+    import sqlite3, time
+    from datetime import datetime, timezone
+    from conductor.connections import connection_snapshot
+    home = tmp_path / 'codex-home'; (home / 'sessions').mkdir(parents=True)
+    monkeypatch.setenv('CODEX_HOME', str(home))
+    session = gateway.context.session_id
+    rollout = home / 'sessions' / 'native.jsonl'
+    now = time.time()
+    stamp = datetime.fromtimestamp(now-age, timezone.utc).isoformat()
+    rows = [{'type': 'session_meta', 'payload': {'id': session, 'cwd': str(gateway.context.project_path)}},
+        {'type': 'event_msg', 'timestamp': stamp, 'payload': {'type': 'task_started', 'turn_id': 'turn-1'}},
+        {'type': 'event_msg', 'timestamp': stamp, 'payload': {'type': 'item_completed', 'turn_id': 'turn-1', 'item': {'private': 'secret-body'}}}]
+    if terminal: rows.append({'type': 'event_msg', 'timestamp': stamp, 'payload': {
+        'type': 'task_complete' if terminal == 'older_turn_complete' else terminal,
+        'turn_id': 'previous-turn' if terminal == 'older_turn_complete' else 'turn-1'}})
+    rollout.write_text('\n'.join(json.dumps(item) for item in rows)+'\n', encoding='utf-8')
+    dbpath=home/'state_5.sqlite'
+    with sqlite3.connect(dbpath) as db:
+        db.execute('create table threads(id text, rollout_path text, cwd text, archived int)')
+        db.execute('insert into threads values(?,?,?,0)',(session,str(rollout),str(gateway.context.project_path)))
+    before=rollout.read_bytes()
+    result=connection_snapshot(gateway, now=now)
+    row=next(item for item in result['agents'] if item['kind']=='controller')
+    assert row['sessions'][0]['state'] == expected
+    assert row['sessions'][0]['runtime_source'] == 'codex_native_events'
+    assert 'secret-body' not in json.dumps(result) and rollout.read_bytes()==before
+    with sqlite3.connect(dbpath) as db: db.execute('update threads set cwd=?',(str(tmp_path/'other-project'),))
+    row=next(item for item in connection_snapshot(gateway)['agents'] if item['kind']=='controller')
+    assert row['status']=='unverified' and row['sessions'][0]['state']=='unknown'
 
 
 def test_workbench_keeps_multiple_controllers_and_their_tasks_separate(gateway, project):

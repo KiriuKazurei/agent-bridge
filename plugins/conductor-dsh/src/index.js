@@ -26,7 +26,7 @@ import { ConductorDshService } from './service.js';
 import { registerTools } from './tools.js';
 import { registerCommand } from './commands.js';
 import { registerApi } from './api.js';
-import { describeError, nowSec, readJson } from './util.js';
+import { bridgeError, describeError, nowSec, readJson } from './util.js';
 
 export { classifyFailure, nativeProgress } from './executor.js';
 
@@ -81,8 +81,7 @@ export async function apply(ctx, rawConfig) {
   // --- 2. project discovery and consumer lock --------------------------------
   const projects = new ProjectRegistry({ logger, identity, health });
   const budget = new Budget(config.maxActive);
-  const runtimeRef = { resolve: executable => resolveExecutable(config, executable), tools: ctx.tools };
-  const catalog = new CatalogCollector({ llm: ctx.get('llm'), logger, config, health });
+  const runtimeRef = { resolve: executable => resolveExecutable(config, executable), tools: ctx.tools };  const catalog = new CatalogCollector({ llm: ctx.get('llm'), logger, config, health });
   const controls = new Map();
   const executions = new Map();
   const approvals = new ApprovalBridge({
@@ -130,12 +129,25 @@ export async function apply(ctx, rawConfig) {
   // --- 4. approvals ----------------------------------------------------------
   approvals.apply();
 
+  // Groups this activation has not touched yet are stated explicitly, so the
+  // status document never leaves a reader guessing between "unknown" and
+  // "nothing happened here yet".
+  health.set('native_parent', 'disabled', { reason: 'no execution attempt has bound a native parent session yet' });
+  health.set('control_plane', 'disabled', { reason: 'not initialised',
+    note: 'the control plane is optional; mailbox and approval v1 remain authoritative' });
+  health.set('mcp', 'disabled', { reason: config.mcp.enabled ? 'awaiting mcp.ensure' : 'mcp.enabled=false',
+    server_name: config.mcp.serverName });
+  health.set('route', 'unknown', { reason: 'no attempt has reported a requested/effective route yet' });
+
   // --- 5. optional control plane --------------------------------------------
-  const controlArmed = config.mode !== 'executor';
+  // The control plane serves executors too (commands such as
+  // plugin.prepare_reload target any bound instance); the connection attempt is
+  // optional by design and degrades to a stated fact when no service exists.
+  const controlArmed = config.enabled;
   const capabilities = buildCapabilities({
     approvalArmed: approvals.armed,
     mcpArmed: config.mcp.enabled,
-    controlArmed: false, // filled after registration negotiates
+    controlArmed: false, // set after registration actually negotiates
   });
 
   // --- 6. management service + surfaces -------------------------------------
@@ -148,8 +160,26 @@ export async function apply(ctx, rawConfig) {
       return attempts;
     },
   };
+  /**
+   * Aggregate control-plane view. One Conductor control plane serves the
+   * profile, so the first bound project's client is the representative; when no
+   * project is bound there is no control plane to report, and that absence is
+   * stated instead of appearing as a green light.
+   */
+  const controlView = {
+    state() {
+      const clients = [...controls.values()];
+      if (clients.length === 0) {
+        return { available: false, registered: false, discovery: 'no_bound_project',
+          degraded_note: 'the control plane is discovered per bound project' };
+      }
+      const states = clients.map(client => client.state());
+      const registered = states.find(state => state.registered) ?? states[0];
+      return { ...registered, projects: states.length };
+    },
+  };
   const operations = new Operations({
-    catalog, mcp, executor: executorView, mailbox: null, control: null, health, logger, config, identity,
+    catalog, mcp, executor: executorView, mailbox: null, control: controlView, health, logger, config, identity,
     unresolved: async () => {
       const aggregate = { active: [], unknown: [], pending_approval: [], queued: [] };
       for (const { mailbox } of executions.values()) {
@@ -160,17 +190,26 @@ export async function apply(ctx, rawConfig) {
     },
   });
   const diagnostics = new Diagnostics({ ctx, config, identity, health, catalog, mcp, approvals,
-    control: null, projects, executor: executorView, logger, packageMeta });
+    control: controlView, projects, executor: executorView, logger, packageMeta });
   const service = new ConductorDshService({ ctx, config, identity, health, catalog, mcp, approvals,
-    control: null, projects, executor: executorView, operations, diagnostics, logger });
+    control: controlView, projects, executor: executorView, operations, diagnostics, logger });
   service.capabilities = capabilities;
 
   base.disposers.push(registerTools({ ctx, service, logger }));
   base.disposers.push(registerCommand({ ctx, service, logger }));
-  const api = registerApi({ ctx, service, logger });
-  if (api) base.disposers.push(api);
-  else health.set('installation', 'degraded', { panel_transport: 'unavailable',
-    reason: 'the shared /api channel (ctx.connection) is not composed in this Host; the panel stays hidden' });
+  // The panel route joins the shared `/api` channel, which is provided by the
+  // Connection Host row. That row may activate after this bundle, so the route is
+  // registered through `ctx.inject` and appears as soon as the channel exists —
+  // never dropped because of activation order.
+  ctx.inject(['connection'], inner => {
+    const api = registerApi({ ctx: inner, service, logger });
+    if (api) {
+      health.set('installation', 'ok', { panel_transport: 'registered', panel_route: '/api/conductor-dsh' });
+      return api;
+    }
+    health.set('installation', 'degraded', { panel_transport: 'unavailable',
+      reason: 'the shared /api channel rejected the panel route' });
+  });
 
   // --- 7. project binding ----------------------------------------------------
   if (config.enabled) {
@@ -242,7 +281,11 @@ export async function apply(ctx, rawConfig) {
           mode: config.mode,
           owner: { pid: process.pid, process_started_at: identity.startedAt, lock_owner: mailbox.owner } });
         const accepted = control.connection?.accepted_capabilities ?? [];
-        const negotiated = capabilities.filter(capability => accepted.includes(capability));
+        // Capabilities are only what the control plane actually negotiated —
+        // `control.v1` enters the list here, after registration succeeded.
+        const negotiated = buildCapabilities({
+          approvalArmed: approvals.armed, mcpArmed: config.mcp.enabled, controlArmed: true,
+        }).filter(capability => accepted.includes(capability));
         service.capabilities = negotiated.length ? negotiated : capabilities;
         health.set('control_plane', 'ok', { registered: true, accepted: control.connection.accepted_version,
           accepted_capabilities: accepted });
@@ -327,16 +370,14 @@ export async function apply(ctx, rawConfig) {
   }, Math.max(60, config.catalog.refreshIntervalSeconds) * 1000);
   catalogTimer.unref?.();
   base.timers.push(catalogTimer);
-  base.handlers.push(ctx.on('llm/adapters-updated', () => {
-    void catalog.refresh({ allowNetwork: config.catalog.allowProviderNetwork, reason: 'adapters-updated' }).catch(() => {});
-  }));
-  base.handlers.push(ctx.on('app-boot/config-reload', () => {
-    void catalog.refresh({ allowNetwork: config.catalog.allowProviderNetwork, reason: 'config-reload' }).catch(() => {});
-  }));
+  base.handlers.push(ctx.on('llm/adapters-updated', () => catalog.scheduleRefresh('adapters-updated')));
+  base.handlers.push(ctx.on('app-boot/config-reload', () => catalog.scheduleRefresh('config-reload')));
+  const stopCatalogTimer = () => { if (catalog.refreshTimer) clearTimeout(catalog.refreshTimer); };
 
   // --- 12. stop: new work first, then handles, then final facts -------------
   ctx.effect(() => async () => {
     for (const timer of base.timers) clearInterval(timer);
+    stopCatalogTimer();
     for (const handler of base.handlers) { try { handler(); } catch {} }
     mcp.closed = true;
     await mcp.dispose().catch(error => logger.warn(`conductor-dsh mcp dispose: ${describeError(error)}`));
@@ -375,25 +416,53 @@ function probeHostApi(ctx) {
 }
 
 /**
- * Resolve an executable only through the verified installation manifest of
- * `runtime.installation_ref`. A command payload can never introduce a path.
+ * Resolve an executable through the verified installation manifest named by
+ * `runtime.installation_ref`.
+ *
+ * The manifest is the only source of executable paths. Its shape is
+ * `{ "entrypoints": { "<name>": "<absolute path>" }, ... }`; a command is a
+ * manifest *entry name* (never a path), and the resolved file must exist. A
+ * command payload therefore cannot introduce a new executable, and a request to
+ * start an unverified binary fails as `runtime_missing` instead of running.
  */
-function resolveExecutable(config, command) {
-  if (typeof command !== 'string' || !command) {
-    throw Object.assign(new Error('mcp.command must name an executable from the verified installation manifest'),
-      { code: 'runtime_missing', status: 503 });
+async function resolveExecutable(config, command) {
+  const fail = (code, message, details) => {
+    throw bridgeError(code, message, { status: code === 'invalid_args' ? 400 : 503, details });
+  };
+  if (typeof command !== 'string' || !command.trim()) {
+    fail('invalid_args', 'mcp.command must name an entry declared by runtime.installation_ref');
+  }
+  if (path.isAbsolute(command) || /[\\/]/.test(command)) {
+    fail('invalid_args', 'mcp.command must be a manifest entry name, not a path',
+      { command, note: 'point runtime.installation_ref at the verified install manifest instead' });
   }
   const ref = config.runtime.installation_ref;
   if (!ref) {
-    throw Object.assign(new Error('runtime.installation_ref is not configured; refusing to start an unverified executable'),
-      { code: 'runtime_missing', status: 503 });
+    fail('runtime_missing', 'runtime.installation_ref is not configured; refusing to start an unverified executable');
   }
-  if (path.isAbsolute(command)) {
-    throw Object.assign(new Error('mcp.command must be a manifest-relative entry, not an absolute path'),
-      { code: 'invalid_args', status: 400 });
+  const manifest = await readJson(ref);
+  if (!manifest || typeof manifest !== 'object') {
+    fail('runtime_missing', `runtime.installation_ref ${ref} is missing or not readable JSON`, { installation_ref: ref });
   }
-  const resolved = path.resolve(path.dirname(ref), command);
-  return resolved;
+  const entrypoints = manifest.entrypoints;
+  if (!entrypoints || typeof entrypoints !== 'object' || Array.isArray(entrypoints)) {
+    fail('runtime_missing', `installation manifest ${ref} declares no entrypoints`, { installation_ref: ref });
+  }
+  const declared = entrypoints[command];
+  if (typeof declared !== 'string' || !declared) {
+    fail('runtime_missing', `installation manifest has no entrypoint named "${command}"`,
+      { installation_ref: ref, declared: Object.keys(entrypoints) });
+  }
+  if (!path.isAbsolute(declared)) {
+    fail('runtime_missing', `installation manifest entrypoint "${command}" is not an absolute path`,
+      { installation_ref: ref, entrypoint: command });
+  }
+  try { await fs.access(declared); }
+  catch (error) {
+    fail('runtime_missing', `installation manifest entrypoint "${command}" does not exist (${error.code ?? 'unreadable'})`,
+      { installation_ref: ref, entrypoint: command, path: declared });
+  }
+  return declared;
 }
 
 async function readPackageMeta() {

@@ -29,9 +29,11 @@
     "approval_client": "approval-client.mjs"
   },
   "notes": [
-    "capabilities are advertised only after the corresponding module is armed and the Host service it needs is present",
+    "capabilities are advertised only after the corresponding module is armed and the Host service it needs is present; control.v1 enters the list only after the control plane actually negotiates it",
     "the Conductor control plane (/api/bridge/v1/*) is not part of the current Conductor server; its absence is reported as control_unavailable and the legacy mailbox + approval v1 channels remain authoritative",
     "negotiated_protocol is not exposed by @deepseek-ai/dsh-mcp-client@0.2.1-rc.2; the field reports null with source host-sdk-not-exposed instead of a guessed version",
-    "file digests are reported at runtime by the diagnostic export (which hashes the loaded revision), not hard-coded here"
+    "file digests are reported at runtime by the diagnostic export (which hashes the loaded revision), not hard-coded here",
+    "MCP mounts have two surfaces: controller-session (inside mcp.controllerSessionIds agent scope, tools visible to that session only) and plugin-private (management channel, invisible to every model)",
+    "architectural guards: src/contract.js validates the status document at the API boundary, util.assertJsonable rejects Promises/functions in responses, the client translate wrapper never renders a missing key, and all theme tokens are aliased in one block with literal fallbacks"
   ]
 }

@@ -5,7 +5,7 @@ import time
 
 
 INFRA_FAILURES = {"model_busy", "rate_limited", "transport", "configuration"}
-CLASSIFIER_REVISION = "2026-10-24.2"
+CLASSIFIER_REVISION = "2026-10-27.1"
 MANUAL_RECOVERY_FAILURES = {"upstream_request_rejected"}
 
 
@@ -23,7 +23,8 @@ def classify_failure(message: str, *, now: float | None = None) -> dict:
         category = "upstream_request_rejected" if rejected else "upstream_denied"
     elif re.search(r'(?<!\d)429(?!\d)', lowered) or any(s in lowered for s in ("rate_limit", "call_count_limit")):
         category = "rate_limited"
-    elif any(s in lowered for s in ("does not support reasoning", "unsupported reasoning", "reasoningeffort", "exact provider and model", "has no configured model")):
+    elif (re.match(r'^\s*(?:llmerror\s*:\s*)?no adapter registered for provider\s+["\'][^"\']+["\'](?:\s|$)', flattened)
+          or any(s in lowered for s in ("does not support reasoning", "unsupported reasoning", "reasoningeffort", "exact provider and model", "has no configured model"))):
         category = "configuration"
     elif re.search(r'(?<!\d)(?:503|502|504)(?!\d)', lowered) or any(s in lowered for s in ("econnreset", "etimedout", "connection reset", "service unavailable")):
         category = "transport"

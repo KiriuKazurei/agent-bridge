@@ -24,7 +24,7 @@ test('Python and native plugin use the shared failure classification corpus', as
   for (const item of cases) {
     const result = classifyFailure(item.message, item.now);
     assert.equal(result.failure_class, item.expected, item.message);
-    assert.equal(result.classifier_revision, '2026-10-24.2');
+    assert.equal(result.classifier_revision, '2026-10-27.1');
     for (const key of ['retry_at', 'retry_after']) if (key in item) assert.equal(result[key], item[key]);
   }
 });

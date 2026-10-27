@@ -8,6 +8,8 @@ import secrets
 import sys
 import os
 import threading
+import re
+from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.resources import files
 from urllib.parse import urlparse, parse_qs
@@ -18,6 +20,49 @@ from conductor.errors import ConductorError
 from conductor.workbench import build_workbench
 from conductor.mcp_reload import host_homes, reload_registered_mcp
 from conductor.runtime import request_project_restart
+from conductor.session_transfer import read_session, inspect_transfer, export_transfer, TransferError
+from conductor.connections import connection_snapshot, probe_connection
+
+
+def _session_transfer(gateway, operation, data):
+    required = {"source_path", "target"}
+    allowed = required | {"harness", "leaf_id"}
+    if operation == "export":
+        required |= {"expected_sha256", "request_id"}
+        allowed |= required
+    if not required <= set(data) or set(data) - allowed:
+        raise ValueError("invalid session transfer fields")
+    if not isinstance(data["source_path"], str) or not Path(data["source_path"]).is_absolute():
+        raise ValueError("source_path must be an explicitly selected absolute file")
+    if data.get("leaf_id") is not None and not isinstance(data["leaf_id"], str):
+        raise ValueError("leaf_id must be a string")
+    try:
+        bundle = read_session(data["source_path"], harness=data.get("harness", "auto"), leaf_id=data.get("leaf_id") or None)
+        report = inspect_transfer(bundle, data["target"])
+        if operation == "inspect":
+            preview = [{**node, "text": node["text"][:4000], "preview_truncated": len(node["text"]) > 4000}
+                       for node in bundle["messages"][:40]]
+            return {"report": report, "messages": preview,
+                    "preview_limited": len(bundle["messages"]) > 40 or any(n["preview_truncated"] for n in preview)}
+        if bundle["source"]["sha256"] != data["expected_sha256"]:
+            raise ConductorError("source_changed", "源会话已变化，请重新检查预览后导出")
+        request_id = data["request_id"]
+        if not isinstance(request_id, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", request_id):
+            raise ValueError("invalid transfer request_id")
+        root = gateway.ledger.root / "session-transfers"
+        output = root / request_id
+        if root.is_symlink() or output.is_symlink() or not output.resolve().is_relative_to(gateway.ledger.root.resolve()):
+            raise ConductorError("transfer_path_rejected", "交接包目录不能重定向到项目账本以外")
+        if output.exists():
+            saved = json.loads((output / "report.json").read_text(encoding="utf-8"))
+            if saved.get("source") != report["source"] or saved.get("target") != report["target"]:
+                raise ConductorError("transfer_conflict", "同一操作 ID 不能导出不同源或目标")
+            report = saved
+        else:
+            report = export_transfer(bundle, output, target=data["target"])
+        return {"report": report, "output_path": str(output)}
+    except (TransferError, OSError) as exc:
+        raise ConductorError("session_transfer_invalid", str(exc)) from exc
 
 
 def _process_running(pid: int) -> bool:
@@ -99,12 +144,14 @@ def create_server(gateway, port: int = 0, token: str | None = None, *, desktop=F
                         return self.send(403, {"error": "plugin_scope_only"})
                     if parsed.path == "/api/approvals":
                         return self.send(200, {"approvals": gateway.approvals.list()})
+                    if parsed.path == "/api/connections":
+                        return self.send(200, connection_snapshot(gateway))
                     if parsed.path == "/api/state":
                         graph = gateway.graph_get()
                         approval_items = gateway.approvals.list()
                         return self.send(200, {"graph": graph, "workbench": build_workbench(gateway, graph, approval_items), "capabilities": gateway.describe(),
                             "approvals": approval_items, "project": str(gateway.context.project_path),
-                            "service": {"pid": os.getpid()},
+                            "service": {"pid": os.getpid()}, "connections": connection_snapshot(gateway),
                             "dsh": {"parent_session_id": gateway.config.dsh_session_id,
                                     "provider": gateway.config.dsh_provider, "model": gateway.config.dsh_model}})
                     if parsed.path == "/api/task":
@@ -134,7 +181,8 @@ def create_server(gateway, port: int = 0, token: str | None = None, *, desktop=F
                 return self.send(403, {"error": "browser_mutation_rejected"})
             role = self.role(self.headers.get("Authorization", ""))
             route = urlparse(self.path).path
-            expected = "human" if route in {"/api/approvals/decide", "/api/runtime/restart", "/api/runtime/reload"} else "plugin"
+            expected = "human" if route in {"/api/approvals/decide", "/api/runtime/restart", "/api/runtime/reload",
+                "/api/session-transfers/inspect", "/api/session-transfers/export", "/api/connections/probe"} else "plugin"
             if not desktop or role != expected:
                 return self.send(403, {"error": "approval_scope_rejected"})
             try:
@@ -144,8 +192,17 @@ def create_server(gateway, port: int = 0, token: str | None = None, *, desktop=F
                 data = json.loads(self.rfile.read(size))
                 if not isinstance(data, dict):
                     raise ValueError("body must be an object")
+                if route == "/api/connections/probe":
+                    if set(data) - {'target', 'session_id'} or data.get('target', 'dsh:desktop') not in {'dsh:desktop', 'codex', 'cursor', 'dsh', 'pi', 'workbuddy'}:
+                        raise ValueError("invalid connection probe target")
+                    if data.get('session_id') is not None and not isinstance(data['session_id'], str):
+                        raise ValueError("session_id must be a string")
+                    # Only reads heartbeat files; do not block task/approval observation while waiting.
+                    return self.send(200, probe_connection(gateway, target=data.get('target', 'dsh:desktop'), session_id=data.get('session_id')))
                 with lock:
-                    if route in {"/api/runtime/restart", "/api/runtime/reload"}:
+                    if route in {"/api/session-transfers/inspect", "/api/session-transfers/export"}:
+                        result = _session_transfer(gateway, route.rsplit("/", 1)[-1], data)
+                    elif route in {"/api/runtime/restart", "/api/runtime/reload"}:
                         if set(data) != {"request_id"}:
                             raise ValueError("expected request_id")
                         if route.endswith("/reload"):

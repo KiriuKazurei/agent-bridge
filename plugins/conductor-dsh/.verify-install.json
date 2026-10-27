@@ -1,0 +1,10 @@
+{
+  "name": "conductor-dsh-verification-placeholder",
+  "version": "0.0.0",
+  "entrypoints": {},
+  "notes": [
+    "This file was used once to verify the conductor-dsh MCP mount path and is intentionally empty.",
+    "The supported example lives in installation-manifest.example.json.",
+    "Safe to delete."
+  ]
+}

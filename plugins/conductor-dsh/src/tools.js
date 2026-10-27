@@ -44,7 +44,7 @@ export function registerTools({ ctx, service, logger }) {
 
   disposers.push(ctx.tools.register({
     name: 'conductor_dsh_models',
-    description: 'List the model directory this DSH runtime reported for the bound Conductor project, with revision, expiry, per-provider completeness and per-model declared capabilities. Capability fields that the source did not report are null and are never inferred from a model name. Read-only: does not call a provider unless allow_provider_network is true.',
+    description: 'List the model directory this DSH runtime reported for the bound Conductor project, with revision, expiry, per-provider completeness and per-model declared capabilities. Capability fields that the source did not report are null and are never inferred from a model name. Read-only: never runs an inference. The directory read uses the runtime\'s loaded adapters; an adapter whose catalog lives remotely may query its provider during this read — the refresh therefore reports allow_provider_network alongside the revision.',
     parameters: {
       refresh: {
         type: 'boolean',
@@ -172,7 +172,7 @@ export function registerTools({ ctx, service, logger }) {
         return { text: `diagnostic exported: ${file.path} (${file.bytes} bytes, sha256 ${file.sha256.slice(0, 16)}…)` };
       }
       const snapshot = service.diagnostics.snapshot();
-      return { text: renderStatus(snapshot), json: jsonText(snapshot, true) };
+      return { text: renderDiagnostic(snapshot), json: jsonText(snapshot, true) };
     },
     presentCall: args => ({ card: 'generic', title: 'Conductor diagnostics', kind: 'other', rawInput: args ?? {} }),
   }));
@@ -279,5 +279,41 @@ function renderCatalog(catalog) {
       lines.push(`  - ${model.model_id} (${model.display_name}) selectable=${String(model.selectable)} ${bits.join(' ')}`);
     }
   }
+  return lines.join('\n');
+}
+
+/**
+ * Render the redacted diagnostic document. Its shape differs from the live
+ * status document (installation/config/approvals are already sanitized
+ * records), so it gets its own renderer instead of being forced through
+ * {@link renderStatus}, which reads live-status field names.
+ */
+function renderDiagnostic(snapshot) {
+  const identity = snapshot.identity ?? {};
+  const installation = snapshot.installation ?? {};
+  const config = snapshot.config ?? {};
+  const catalog = snapshot.catalog ?? {};
+  const mcp = snapshot.mcp ?? {};
+  const lines = [
+    `conductor-dsh ${installation.package_version ?? '?'} · revision ${String(installation.loaded_revision ?? '').slice(0, 12)}…`,
+    `profile ${identity.profile_id ?? '?'} (${identity.profile_id_source ?? '?'}) · instance ${String(identity.plugin_instance_id ?? '').slice(-8)} · host ${installation.host_version ?? '?'}`,
+    `compatible dsh: ${installation.compatible_dsh_range ?? '?'}`,
+    `mode=${config.mode ?? '?'} config=${config.origin ?? '?'} enabled=${String(config.enabled)}`,
+    '',
+    '分层健康（各项独立，不构成单一结论）：',
+  ];
+  for (const [group, layer] of Object.entries(snapshot.health?.layers ?? {})) {
+    lines.push(`  ${group.padEnd(14)} ${layer.state}${layer.detail ? '  ' + JSON.stringify(layer.detail) : ''}`);
+  }
+  lines.push('', `模型目录：revision=${String(catalog.catalog_revision)} stale=${String(catalog.stale)} complete=${String(catalog.complete)} providers=${(catalog.providers ?? []).length}`);
+  for (const provider of catalog.providers ?? []) {
+    lines.push(`  ${provider.provider_id} models=${(provider.models ?? []).length}${provider.error ? ' error=' + provider.error : ''}`);
+  }
+  lines.push('', `MCP：enabled=${String(mcp.enabled)} connections=${(mcp.connections ?? []).length}`);
+  for (const connection of mcp.connections ?? []) {
+    lines.push(`  ${connection.connection_key}: ${connection.state} tools=${String(connection.tool_count)}`);
+  }
+  lines.push(`审批：${String(snapshot.approvals?.mode ?? '?')} · 控制面 available=${String(snapshot.control_plane?.available)}`);
+  lines.push(`脱敏：${(snapshot.redaction?.dropped ?? []).join(', ')}`);
   return lines.join('\n');
 }

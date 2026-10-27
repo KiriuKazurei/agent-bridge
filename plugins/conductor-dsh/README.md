@@ -6,6 +6,21 @@ DSH 侧 Conductor 集成插件。安装一个包、配置一份文档，即可�
 需求合同见 [docs/DSH_PLUGIN_SPEC.md](../../docs/DSH_PLUGIN_SPEC.md)，它是本插件行为的唯一依据。
 本 README 只说明**已实现的行为**与**如实降级的边界**。
 
+## 0. 架构防线（防止同类 bug 再次发生）
+
+开发中真实出现过、并已用结构手段堵住的缺陷类别：
+
+| 缺陷类别 | 结构防线 |
+|---|---|
+| 翻译函数被当词典（`t.key` → 渲染 `undefined`） | client `makeTranslate` 包装器：查不到键时回退内置词典并在 console 报错，**永远不渲染 undefined**；`checkDictionaryParity` 在加载时比对中英键集 |
+| 主题 token 名写错（整条 CSS 规则静默失效） | 所有 token 引用收敛到 `.cdh-root` 的**一个别名块**，每个别名带字面兜底；其余规则只消费 `--cdh-*` |
+| Promise/函数混进 JSON 响应（序列化成 `{}`） | `util.assertJsonable` 在 API 边界拒绝非可序列化值并报出路径 |
+| service↔panel 状态文档漂移 | `src/contract.js` 在 `/api/conductor-dsh status` 边界校验字段与分层完整性，缺失项写入日志并附 `contract_problems` |
+| 无效的 `ctx.effect` 返回值导致激活失败 | 效果回调只返回清理函数或 undefined（本文件约定），返回值即契约 |
+| 可执行文件路径注入 | `mcp.command` 只接受 `runtime.installation_ref` 清单里的 entrypoint 键名，绝对路径直接 `invalid_args` |
+| 激活顺序导致的依赖缺失 | 必需服务走 `inject`，可选服务（connection 等）走 `ctx.inject([...], …)` 延迟装配 |
+| 目录变更风暴 | 事件驱动刷新统一走 `catalog.scheduleRefresh` 去抖 |
+
 ## 1. 三种生命周期严格分开
 
 | 生命周期 | 归属 | 本插件的动作 |
@@ -69,44 +84,71 @@ mcp:
   enabled: true
   controllerSessionIds: ["session-…"]   # 只有这些主控会话获得 mcp__conductor__* 工具
   transport: stdio
-  command: python.exe                  # 相对 runtime.installation_ref 的清单条目，不接受绝对路径
+  command: python                      # 必须是 installation_ref 清单里的 entrypoint 名称，不能是路径
   args: ["-m", "conductor.mcp_server"]
   cwd: E:\AI\agent bridge
 runtime:
-  installation_ref: E:\AI\agent bridge\安装清单.json
+  installation_ref: E:\AI\agent bridge\plugins\conductor-dsh\installation-manifest.example.json
 ```
 
-`runtime.installation_ref` 缺失或无法核验时返回 `runtime_missing`，插件不会启动未核验的可执行文件，
-也不会联网下载运行时。
+`runtime.installation_ref` 指向的清单格式见 `installation-manifest.example.json`：
+
+```json
+{
+  "name": "conductor-local-install",
+  "version": "0.2.0",
+  "entrypoints": { "python": "E:\\AI\\agent bridge\\.venv\\Scripts\\python.exe" },
+  "source_root": "E:\\AI\\agent bridge"
+}
+```
+
+规则：`entrypoints` 是**唯一**可执行文件来源；`mcp.command` 只接受清单里的键名，
+传绝对路径会被 `invalid_args` 拒绝；清单缺失、键名不存在或文件不存在都返回
+`runtime_missing`，插件不会启动未核验的可执行文件，也不会联网下载运行时。
 
 ## 4. 已验收 / 未实机验收
 
-**本机已验证**（插件真实加载、Host 检查）：
+**本机已真实验收**（在当前 profile 安装并激活后逐项执行）：
 
-- 插件行激活、`Config` schema 可读、工具/命令/面板注册存在；
-- 分层健康逐项输出，rollup 明确标注“不是事实”；
-- `mcp.enabled=false` 时 `mcp.ensure` 返回 `capability_unavailable`（不伪造成功）；
-- `plugin.prepare_reload` 只列排空清单；
-- 诊断导出不含 key / 令牌 / prompt / 工具参数。
+| 项 | 观测结果 |
+|---|---|
+| 插件激活 | `application: applied`，行 `include:conductor-dsh` = `fiberPhase: active` |
+| 模型目录 | 6 个 provider / 29 个模型；上下文、输出上限、输入模态、原生 reasoning efforts 均来自 Host 实际报告；源缺失（如 shapi 的输出上限）如实为 `null` |
+| MCP 作用域挂载 | `mcp.ensure` → `state=ready`、`discovery_completed=true`、**发现 32 个工具**、`tools_revision` 为 schema 内容哈希 |
+| 工具目录刷新 | `mcp.refresh_tools` → `mechanism` 由 `mount` 变为 `sdk-client-remount`，内容未变则 revision 稳定 |
+| 重连 / 停止 | `mcp.reconnect` → `dispose_and_rebuild`；`mcp.stop` → `disposed=true`（工具注册真实释放） |
+| 外部宿主 | `target.host=cursor` → `external_host_action_required`，不伪重连 |
+| 未核验运行时 | 清单缺失/键名不存在 → `runtime_missing`；`mcp.command` 传绝对路径 → `invalid_args` |
+| 操作幂等 | 同 `request_id` 同内容复用原结果；同 id 不同内容 → `request_id was already used with different content` |
+| 排空检查 | `plugin.prepare_reload` → `drained=true`，不自我卸载 |
+| 诊断脱敏 | 导出 30 KB；`envRefs`/`headerRefs` 均为 `[redacted]`；全文无 key/Bearer/令牌 |
+| 原生审批观察 | 真实捕获 `approval/asked → approval/decided`，`native-ui` 模式下标注 `answerer=observed-only` |
+| legacy 配置迁移 | profile 旧块（`project`/`maxActive`/`autoDiscover`）→ `config=legacy-migrated` |
+| 安全默认 | 还原后 `mcp.enabled=false`：不启动额外进程、不挂主控 MCP，`mcp.lifecycle.v1` 能力自动撤销 |
 
 **未实机验收**（依赖本仓库当前不存在的服务端或真实联调）：
 
-- `/api/bridge/v1/*` 全链路（Conductor 侧尚未实现）；
-- 真实原生审批闭环（asked → 桥接 → 人工决定 → allowed-once → 原生执行 → decided → ack）；
-- 真实派发/取消/崩溃对账、429 冷却、交付与主控 accept 四门禁；
-- Web 面板的目视渲染效果（本会话无浏览器控制，仅验证了注册与资源）。
+- `/api/bridge/v1/*` 全链路（Conductor 控制面服务端尚未实现，插件如实报 `control_unavailable`）；
+- 审批**桥接**闭环（asked → 提交核心 → 人工决定 → allowed-once → 原生执行 → decided → ack），当前只有 `native-ui` 观察链验证；
+- 真实任务派发/取消/崩溃对账、429 冷却、交付与主控 accept 四门禁；
+- Web 面板目视渲染（本会话无浏览器控制，仅验证了注册与资源）。
 
 ## 5. 安装
 
+本 profile 采用**软链接安装**：`package.json` 中
+`"conductor-dsh": "file:E:\\AI\\agent bridge\\plugins\\conductor-dsh"`，
+因此直接编辑工作区源码即可生效，无需重新安装，只需在 Plugins 页把该行重新启用（或等 HMR）。
+
+其他环境可用：
+
 ```powershell
-# 推荐：由 DSH 自己安装/链接这个 bundle
+# 推荐：由 DSH 自己链接这个 bundle
 #   plugin_manager install_bundle(target = <本目录绝对路径>)
 ```
 
 旧的离线安装器 `scripts/install-dsh-plugin.mjs` 只认识 0.2.0 的单文件布局
-（`src/index.js` + `approval-client.mjs`）；0.3.0 拆成多模块后请使用 `plugin_manager`，
-或在 profile 中重新链接本目录。升级前先跑 `/conductor reload-check`：存在活动的、未知的或待审批的
-执行时不要卸载。
+（`src/index.js` + `approval-client.mjs`）；0.3.0 拆成多模块后请使用软链接或 `plugin_manager`。
+升级前先跑 `/conductor reload-check`：存在活动的、未知的或待审批的执行时不要卸载。
 
 ## 6. 明确不做的事
 

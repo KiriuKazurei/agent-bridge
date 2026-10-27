@@ -22,6 +22,7 @@
     "approval-client.mjs",
     "cordis.patch.yml",
     "manifest.json",
+    "installation-manifest.example.json",
     "locale/*.json",
     "icon.svg",
     "README.md"

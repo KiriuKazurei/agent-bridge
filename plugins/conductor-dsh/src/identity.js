@@ -33,14 +33,20 @@ export class Identity {
     this.protocol = PROTOCOL;
     this.supportedVersions = PROTOCOL_VERSIONS;
     this.apiVersion = API_VERSION;
-    const hint = profileRootHint();
+    const hint = profileRootHint(packageMeta.dir);
     this.profileDir = hint.profile_dir;
     this.profileSource = hint.source;
-    this.profileSeed = process.env.DSH_PROFILE ?? hint.profile_dir;
+    // `shared` marks an identity that cannot distinguish profiles on this
+    // machine; it is surfaced so a multi-profile conflict is diagnosable.
+    this.profileShared = hint.shared === true;
+    this.profileSeed = hint.profile_dir;
     this.profileId = 'profile-' + sha256Hex(String(this.profileSeed)).slice(0, 16);
     this.hostVersion = readHostVersion();
     this.revision = contentRevision(Object.fromEntries(files.map(file => [file, readSafe(file)])));
     this.moduleRevision = readSafe(path.join(packageMeta.dir, 'src', 'index.js'));
+    // The consumer-lock owner. Stable for this activation only; the lock file
+    // itself carries it so a second profile can tell whose claim it is.
+    this.lockOwner = `owner-${randomUUID()}`;
   }
 
   /** The register payload identity block; secrets never appear here. */

@@ -41,7 +41,7 @@ export class McpManager {
    * Resolve the launch specification once at activation. Executable paths come
    * only from the verified installation manifest, never from a command payload.
    */
-  resolvedSpec() {
+  async resolvedSpec() {
     const mcp = this.config.mcp;
     if (!mcp.enabled) throw bridgeError('capability_unavailable', 'DSH MCP management is disabled (mcp.enabled=false)', { status: 503 });
     if (mcp.transport === 'streamable-http') {
@@ -49,7 +49,7 @@ export class McpManager {
       return { transport: 'streamable-http', serverName: mcp.serverName, url: mcp.url,
         headers: this.#resolveRefs(mcp.headerRefs, 'header'), toolCallTimeoutMs: mcp.toolCallTimeoutMs };
     }
-    const executable = this.runtimeRef.resolve(mcp.command);
+    const executable = await this.runtimeRef.resolve(mcp.command);
     return {
       transport: 'stdio', serverName: mcp.serverName, command: executable,
       args: [...mcp.args], env: this.#resolveRefs(mcp.envRefs, 'env'), cwd: mcp.cwd ?? undefined,
@@ -100,6 +100,7 @@ export class McpManager {
       reconnect_policy_owner: 'host-mcp-client',
       process_identity: record.processIdentity,
       scope_key: record.scopeKey,
+      surface: record.surface,
       mounted_at: record.mountedAt,
       controller_session_id: record.controllerSessionId,
       notes: record.notes,
@@ -121,7 +122,7 @@ export class McpManager {
     const existing = this.connections.get(key);
     if (existing && ['starting', 'ready', 'degraded', 'reconnecting'].includes(existing.state)) return this.#view(existing);
     let spec;
-    try { spec = this.resolvedSpec(); }
+    try { spec = await this.resolvedSpec(); }
     catch (error) {
       this.health.set('mcp', 'blocked', { reason: describeError(error) });
       throw error;
@@ -133,44 +134,82 @@ export class McpManager {
     return controllerSessionId ? `conductor-controller-${controllerSessionId}` : 'conductor-parent-scope';
   }
 
+  /**
+   * Mount one connection. Two surfaces, per spec section 3.5:
+   *
+   * - controller mount (`controllerSessionId` given): the host client is loaded
+   *   as a plugin fiber of THAT agent's context. The fiber context inherits the
+   *   agent's own scope tag, so `mcp__<server>__*` tools land in the agent's
+   *   own layer — visible to that controller session only. Execution children
+   *   never inherit: their scope chain is `child key → preset generation key`,
+   *   which does not pass through the controller agent's key.
+   * - private mount (no controllerSessionId): a plugin-owned scope. The tools
+   *   are registered but visible to no model; this is the management channel
+   *   that must survive a controller reload and carry `conductor_restart`.
+   */
   async #mount(key, spec, controllerSessionId) {
     this.sequence += 1;
     const record = {
       key, spec, controllerSessionId,
+      surface: controllerSessionId ? 'controller-session' : 'plugin-private',
       state: 'starting', revision: `mcp-conn-${this.sequence}`, negotiatedProtocol: null,
       toolsRevision: null, toolCount: null, discoveryCompleted: false, lastSuccessAt: null,
-      failureReason: null, reconnectCount: 0, mountedAt: nowSec(), scopeKey: null,
+      failureReason: null, reconnectCount: 0, mountedAt: nowSec(), scopeKey: null, scopeTag: null,
       scope: null, fiber: null, processIdentity: null, staleDirectory: false, notes: [],
     };
     this.connections.set(key, record);
-    this.health.set('mcp', 'degraded', { connection_key: key, state: 'starting', transport: spec.transport });
+    this.health.set('mcp', 'degraded', { connection_key: key, state: 'starting', transport: spec.transport,
+      surface: record.surface });
     try {
-      const scope = createScope(this.ctx, {});
-      record.scope = scope;
-      record.scopeKey = String(scopeOf(scope.ctx) ?? 'unscoped');
-      // A freshly minted object per mount keeps the client's runtime record and
-      // its Config validation tied to this instance.
+      let mountCtx;
+      if (controllerSessionId) {
+        const agent = this.ctx.agents.get(controllerSessionId);
+        if (!agent?.ctx) {
+          throw bridgeError('capability_unavailable', `controller session ${controllerSessionId} is not live; start it or fix mcp.controllerSessionIds`,
+            { status: 503, details: { controller_session_id: controllerSessionId } });
+        }
+        mountCtx = agent.ctx;
+        record.notes.push(`mounted inside controller session ${controllerSessionId}; tools are visible to that session only`);
+      } else {
+        const scope = createScope(this.ctx, {});
+        record.scope = scope;
+        mountCtx = scope.ctx;
+        record.notes.push('plugin-private scope: registered for management calls, invisible to every model');
+      }
+      // A freshly minted plugin object per mount keeps the client's runtime
+      // record and its Config validation tied to this instance.
       const plugin = {
         name: mcpClientName,
         inject: mcpClientInject,
         Config: McpClientConfig,
         apply: mcpClientApply,
       };
-      const fiber = scope.ctx.plugin(plugin, spec);
+      const fiber = mountCtx.plugin(plugin, spec);
       record.fiber = fiber;
+      // The scope tag of the fiber context is what `tools.schemas(viewerScope)`
+      // needs: passing it makes the registry include this mount's own
+      // registrations instead of only the global layer.
+      const scopeTag = scopeOf(fiber.ctx) ?? null;
+      record.scopeTag = scopeTag;
+      record.scopeKey = String(scopeTag ?? 'unscoped');
       const previous = this.runtimeRef.tools?.schemas?.() ?? [];
       await Promise.resolve(fiber);
       record.state = 'ready';
       record.discoveryCompleted = true;
       record.lastSuccessAt = nowSec();
-      const tools = record.scope.ctx.tools?.schemas?.() ?? [];
-      const names = tools.map(tool => tool.name).filter(name => name.startsWith(`mcp__${this.serverName}__`)).sort();
-      const schemas = tools.filter(tool => names.includes(tool.name)).map(tool => ({ name: tool.name, description: tool.description, parameters: tool.parameters }));
+      const tools = mountCtx.tools?.schemas?.(scopeTag) ?? [];
+      const names = tools
+        .map(tool => tool.name)
+        .filter(name => typeof name === 'string' && name.startsWith(`mcp__${this.serverName}__`))
+        .sort();
+      const schemas = tools
+        .filter(tool => names.includes(tool.name))
+        .map(tool => ({ name: tool.name, description: tool.description, parameters: tool.parameters }));
       record.toolCount = names.length;
       record.toolsRevision = names.length ? contentRevision(schemas) : null;
       record.notes.push(previous.length > 0 ? 'existing tool layer retained' : 'no prior tool generation');
       this.health.set('mcp', 'ok', { connection_key: key, state: 'ready', tool_count: record.toolCount,
-        tools_revision: record.toolsRevision, transport: spec.transport });
+        tools_revision: record.toolsRevision, transport: spec.transport, surface: record.surface });
       return this.#view(record);
     } catch (error) {
       record.state = 'blocked';
@@ -178,6 +217,7 @@ export class McpManager {
       record.discoveryCompleted = false;
       record.staleDirectory = true;
       this.health.set('mcp', 'blocked', { connection_key: key, reason: record.failureReason, transport: spec.transport,
+        surface: record.surface,
         note: 'connection failed; the host client owns automatic reconnection for an established connection' });
       await this.#disposeRecord(record).catch(() => {});
       throw bridgeError('capability_unavailable', `mounting the Conductor MCP connection failed: ${record.failureReason}`,
@@ -253,10 +293,28 @@ export class McpManager {
   async #disposeGeneration(record) {
     const scope = record.scope;
     record.scope = null;
+    record.scopeTag = null;
+    record.toolCount = null;
+    record.toolsRevision = null;
+    record.discoveryCompleted = false;
+    if (scope) {
+      try { await scope.dispose(); return true; }
+      catch (error) {
+        record.notes.push(`dispose_unconfirmed: ${describeError(error)}`);
+        this.logger.warn(`conductor-dsh mcp dispose ${record.key}: ${describeError(error)}`);
+        return false;
+      }
+    }
+    // Controller mount: no owned scope — the client fiber lives under the
+    // controller agent's context, so quiesce that fiber directly.
+    const fiber = record.fiber;
     record.fiber = null;
-    if (!scope) return true;
-    try { await scope.dispose(); return true; }
-    catch (error) {
+    if (!fiber) return true;
+    try {
+      await Promise.resolve(fiber.dispose());
+      while (fiber.inertia) await fiber.inertia;
+      return true;
+    } catch (error) {
       record.notes.push(`dispose_unconfirmed: ${describeError(error)}`);
       this.logger.warn(`conductor-dsh mcp dispose ${record.key}: ${describeError(error)}`);
       return false;

@@ -60,14 +60,14 @@ export function classifyFailure(message, now = Date.now() / 1000) {
   const failure_class = /qoder_model_busy|model_busy|model (is )?busy/.test(text) ? 'model_busy'
     : primary === '403' ? rejected ? 'upstream_request_rejected' : 'upstream_denied'
     : /(?<!\d)429(?!\d)|rate_limit|call_count_limit/.test(text) ? 'rate_limited'
-    : /does not support reasoning|unsupported reasoning|reasoningeffort|exact provider and model|has no configured model/.test(text) ? 'configuration'
+    : /^\s*(?:llmerror\s*:\s*)?no adapter registered for provider\s+["'][^"']+["'](?:\s|$)/.test(flattened) || /does not support reasoning|unsupported reasoning|reasoningeffort|exact provider and model|has no configured model/.test(text) ? 'configuration'
     : /(?<!\d)(?:503|502|504)(?!\d)|econnreset|etimedout|connection reset|service unavailable/.test(text) ? 'transport'
     : /(?<!\d)403(?!\d)/.test(flattened) && rejected ? 'upstream_request_rejected'
     : /(?<!\d)403(?!\d)/.test(flattened) ? 'upstream_denied' : 'executor';
   const match = String(message).replaceAll('\\"', '"').match(/retryAfterSeconds["\s:=]+(\d+)/i);
   const result = {
     failure_class,
-    classifier_revision: '2026-10-24.2',
+    classifier_revision: '2026-10-27.1',
     retry_after: match ? Math.min(3600, Number(match[1])) : ['model_busy', 'rate_limited'].includes(failure_class) ? 30 : 0,
   };
   const reset = flattened.match(/\breset_at["\s:=]+(\d+)/i);
@@ -248,10 +248,17 @@ export class Executor {
       }
       if (!handle) disposed = true; // failed before any native handle existed
       if (!failure && completion && disposed) {
-        await this.mailbox.report(attempt, 'completed', { ...nativeMeta, ...completion, drained: true,
+        // Four gates stay distinct (spec section 3.3): this state is the native
+        // execution fact. Delivery parseability is reported as an independent
+        // fact when the request names a delivery file; core completion and
+        // controller acceptance remain the core's own gates and are never
+        // inferred here.
+        const delivery = await this.#deliveryFact(request);
+        await this.mailbox.report(attempt, 'completed', { ...nativeMeta, ...completion, ...delivery, drained: true,
           pending_approval_ids: [], pending_approvals: [] });
         this.onEvent('attempt.observed', { attempt_id: attempt, native_session_id: nativeMeta.native_session_id,
-          status: 'completed', requested_route: requested, effective_route: completion.effective_route });
+          status: 'completed', requested_route: requested, effective_route: completion.effective_route,
+          delivery_parseable: delivery.delivery_parseable ?? null });
         this.health.set('route', 'ok', { provider: completion.provider, model: completion.model, attempt });
         return;
       }
@@ -276,6 +283,22 @@ export class Executor {
           status: controller.signal.aborted ? 'cancelled' : 'failed', failure_class: info.failure_class,
           classifier_revision: info.classifier_revision, drained: metadata.drained });
       }
+    }
+  }
+
+  /**
+   * Read-only delivery fact: does the file named by the request exist and does
+   * it parse as JSON? Never a verdict — the core decides acceptance.
+   */
+  async #deliveryFact(request) {
+    const path = request.delivery_path;
+    if (typeof path !== 'string' || !path) return {};
+    try {
+      const text = await fs.readFile(path, 'utf8');
+      JSON.parse(text);
+      return { delivery_path: path, delivery_parseable: true };
+    } catch (error) {
+      return { delivery_path: path, delivery_parseable: false, delivery_error: error.code ?? 'unreadable' };
     }
   }
 

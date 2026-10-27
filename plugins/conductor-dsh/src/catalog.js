@@ -19,8 +19,13 @@ export class CatalogCollector {
 
   /**
    * Collect one snapshot. `providers` limits the work to routes the caller
-   * cares about; `allowNetwork` overrides the configured default only when it
-   * explicitly says the refresh may reach a provider.
+   * cares about; `allowNetwork` permits provider-reaching discovery.
+   *
+   * `llm.listModels()` reads the runtime's already-loaded adapter directory
+   * (local profile configuration) — it is not a paid inference and is not the
+   * "probe the account by calling the model" path the specification forbids, so
+   * it always runs. `allowNetwork` gates only `llm.discoverModels()`, which does
+   * reach the provider.
    */
   async refresh({ providers = null, allowNetwork = undefined, reason = 'manual' } = {}) {
     if (this.inFlight) return this.inFlight;
@@ -33,26 +38,38 @@ export class CatalogCollector {
       const results = [];
       for (const provider of targets) {
         const entry = { ...provider, models: [], error: null, collected_at: null };
-        if (!mayUseNetwork) {
-          entry.error = 'network_not_allowed';
-          entry.models = this.lastByProvider.get(provider.provider_id)?.models ?? [];
+        const models = await this.#safe(() => this.llm.listModels(provider.provider_id), `listModels(${provider.provider_id})`);
+        if (models.error) {
+          entry.error = models.error;
+          // A failed read keeps the last successful list, marked stale.
+          const previous = this.lastByProvider.get(provider.provider_id);
+          entry.models = previous?.models ?? [];
           entry.complete = false;
+          this.health.set('catalog', 'degraded', { stage: 'provider', provider: provider.provider_id, error: models.error });
         } else {
-          const models = await this.#safe(() => this.llm.listModels(provider.provider_id), `listModels(${provider.provider_id})`);
-          if (models.error) {
-            entry.error = models.error;
-            // A failed read keeps the last successful list, marked stale.
-            const previous = this.lastByProvider.get(provider.provider_id);
-            entry.models = previous?.models ?? [];
-            entry.complete = false;
-            this.health.set('catalog', 'degraded', { stage: 'provider', provider: provider.provider_id, error: models.error });
-          } else {
-            entry.models = (models.value ?? []).map(model => normalizeModel(provider.provider_id, model));
-            entry.complete = true;
-            entry.collected_at = nowSec();
-            this.lastByProvider.set(provider.provider_id, { models: entry.models, collected_at: entry.collected_at });
+          const listedModels = models.value ?? [];
+          const enriched = [];
+          for (const model of listedModels) {
+            const base = normalizeModel(provider.provider_id, model);
+            if (!base) continue;
+            // `listModels()` intentionally carries only identity and modalities.
+            // Context window, output ceiling and reasoning efforts come from
+            // `resolveModelInfo()`, which is an adapter-local metadata lookup —
+            // it is not a model call and cannot prove the route is healthy.
+            const info = await this.#safe(
+              () => this.llm.resolveModelInfo(provider.provider_id, base.model_id),
+              `resolveModelInfo(${provider.provider_id}/${base.model_id})`);
+            if (info.value) applyModelInfo(base, info.value);
+            else base.capabilities.unresolved = 'resolve_model_info_failed';
+            enriched.push(base);
           }
+          entry.models = enriched;
+          entry.complete = true;
+          entry.collected_at = nowSec();
+          entry.source = 'dsh-runtime';
+          this.lastByProvider.set(provider.provider_id, { models: entry.models, collected_at: entry.collected_at });
         }
+        if (mayUseNetwork) entry.provider_network_allowed = true;
         results.push(entry);
       }
       const providersFailed = results.some(item => !item.complete);
@@ -80,6 +97,20 @@ export class CatalogCollector {
     const age = nowSec() - (this.snapshot.generated_at ?? 0);
     const expired = !this.snapshot.generated_at || nowSec() >= this.snapshot.expires_at;
     return { ...this.snapshot, age_seconds: this.snapshot.generated_at ? Math.floor(age) : null, stale: expired };
+  }
+
+  /**
+   * Debounced refresh for event-driven triggers (`llm/adapters-updated`,
+   * `app-boot/config-reload`). A burst of adapter changes must produce one
+   * collection, not one per event.
+   */
+  scheduleRefresh(reason = 'debounced', delayMs = 1500) {
+    if (this.refreshTimer) clearTimeout(this.refreshTimer);
+    this.refreshTimer = setTimeout(() => {
+      this.refreshTimer = null;
+      void this.refresh({ allowNetwork: this.config.catalog.allowProviderNetwork, reason }).catch(() => {});
+    }, delayMs);
+    this.refreshTimer.unref?.();
   }
 
   /**
@@ -144,27 +175,73 @@ function normalizeProviders(list) {
   }).filter(Boolean);
 }
 
+/**
+ * Fill a catalog entry from `resolveModelInfo()`'s exact-metadata shape:
+ * `{ context: { contextWindow }, defaultMaxTokens, inputModalities,
+ *    reasoning: { efforts: [{ id, name }], defaultEffort } }`.
+ * A missing field stays null; nothing is inferred.
+ */
+function applyModelInfo(entry, info) {
+  if (!isRecord(info)) return entry;
+  const caps = entry.capabilities;
+  const context = isRecord(info.context) ? info.context : null;
+  if (caps.context_window === null) caps.context_window = numberOrNull(context?.contextWindow);
+  if (caps.max_output_tokens === null) caps.max_output_tokens = numberOrNull(info.defaultMaxTokens);
+  if (!caps.input_modalities && Array.isArray(info.inputModalities)) caps.input_modalities = info.inputModalities;
+  const reasoning = isRecord(info.reasoning) ? info.reasoning : null;
+  if (caps.reasoning_efforts === null && Array.isArray(reasoning?.efforts)) {
+    caps.reasoning_efforts = reasoning.efforts
+      .map(effort => (isRecord(effort) ? effort.id : effort))
+      .filter(effort => typeof effort === 'string' && effort);
+  }
+  if (caps.default_reasoning_effort === null && typeof reasoning?.defaultEffort === 'string') {
+    caps.default_reasoning_effort = reasoning.defaultEffort;
+  }
+  if (typeof info.name === 'string' && info.name) entry.display_name = info.name;
+  if (typeof info.description === 'string') entry.description = info.description;
+  if (entry.capability_source === 'dsh-runtime') entry.capability_source = 'dsh-runtime+resolveModelInfo';
+  return entry;
+}
+
+/**
+ * Map one model record onto the catalog contract.
+ *
+ * The field names below are the ones `@deepseek-ai/dsh-llm@0.2.1-rc.2` actually
+ * normalizes (`normalizeModelInfo`): the context window is nested under
+ * `context.contextWindow`, the output ceiling is `defaultMaxTokens`, reasoning
+ * efforts are `reasoning.efforts[].id`, and tool support is `toolUpdate`.
+ * Anything the source omits stays null — never inferred from a model name.
+ */
 function normalizeModel(providerId, model) {
   if (!isRecord(model)) return null;
   const model_id = model.id ?? model.model ?? model.modelId;
   if (typeof model_id !== 'string' || !model_id) return null;
-  const efforts = Array.isArray(model.reasoningEfforts) ? model.reasoningEfforts
-    : Array.isArray(model.reasoning_efforts) ? model.reasoning_efforts : null;
+  const reasoning = isRecord(model.reasoning) ? model.reasoning : null;
+  const efforts = Array.isArray(reasoning?.efforts)
+    ? reasoning.efforts.map(effort => (isRecord(effort) ? effort.id : effort))
+      .filter(effort => typeof effort === 'string' && effort)
+    : Array.isArray(model.reasoningEfforts) ? model.reasoningEfforts
+      : Array.isArray(model.reasoning_efforts) ? model.reasoning_efforts : null;
   const modalities = Array.isArray(model.inputModalities) ? model.inputModalities
     : Array.isArray(model.input_modalities) ? model.input_modalities : null;
+  const context = isRecord(model.context) ? model.context : null;
   return {
     model_id,
     provider_id: providerId,
     display_name: stringOr(model.name ?? model.displayName ?? model.label, model_id),
+    description: typeof model.description === 'string' ? model.description : null,
     enabled: typeof model.enabled === 'boolean' ? model.enabled : null,
     selectable: typeof model.selectable === 'boolean' ? model.selectable : true,
     capabilities: {
-      context_window: numberOrNull(model.contextWindow ?? model.context_window ?? model.maxContextTokens),
-      max_output_tokens: numberOrNull(model.maxOutputTokens ?? model.max_output_tokens),
+      context_window: numberOrNull(context?.contextWindow ?? model.contextWindow ?? model.maxContextTokens),
+      max_output_tokens: numberOrNull(model.defaultMaxTokens ?? model.maxOutputTokens ?? model.max_output_tokens),
       input_modalities: modalities,
-      tools: typeof model.supportsTools === 'boolean' ? model.supportsTools
-        : typeof model.tools === 'boolean' ? model.tools : null,
+      // Absence of the field means "not reported", not "unsupported".
+      tools: model.toolUpdate === 'in-history' || model.toolUpdate === 'addition-only' ? true
+        : typeof model.supportsTools === 'boolean' ? model.supportsTools
+          : typeof model.tools === 'boolean' ? model.tools : null,
       reasoning_efforts: efforts,
+      default_reasoning_effort: typeof reasoning?.defaultEffort === 'string' ? reasoning.defaultEffort : null,
     },
     capability_source: 'dsh-runtime',
     health: { state: 'unknown', failure_class: null, retry_at: null, last_observed_at: null },

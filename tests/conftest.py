@@ -275,3 +275,21 @@ class McpClient:
         if self.proc.stdin:
             self.proc.stdin.close()
         self.proc.wait(timeout=10)
+
+
+def session_transcript(tmp_path, rows, name="session.jsonl"):
+    path = tmp_path / name
+    path.write_text("\n".join(json.dumps(row, ensure_ascii=False) for row in rows) + "\n", encoding="utf-8")
+    return path
+
+
+def codex_session_rows():
+    return [
+        {"type": "session_meta", "payload": {"id": "codex-demo", "cwd": "E:/project", "cli_version": "0.149.1"}},
+        {"type": "event_msg", "payload": {"type": "user_message", "message": "重复的界面投影"}},
+        {"type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "继续修复任务"}]}},
+        {"type": "response_item", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "已有计划"}]}},
+        {"type": "response_item", "payload": {"type": "function_call", "name": "shell", "call_id": "call-1", "arguments": "echo 42"}},
+        {"type": "response_item", "payload": {"type": "function_call_output", "call_id": "call-1", "output": "42"}},
+        {"type": "response_item", "payload": {"type": "reasoning", "encrypted_content": "PRIVATE_ENCRYPTED_REASONING"}},
+    ]

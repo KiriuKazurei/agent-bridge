@@ -337,12 +337,14 @@ def test_legacy_quota_reset_blocks_early_retry_without_rewriting_native_state(ga
 
 
 @pytest.mark.parametrize("calls", [0, 1])
-def test_legacy_missing_model_configuration_retry_requires_zero_native_calls(gateway, calls):
+@pytest.mark.parametrize("error_message", ['LlmError: pi-ai provider "agent2" has no configured model "missing"',
+                                           'LlmError: no adapter registered for provider "auto"'])
+def test_legacy_missing_model_configuration_retry_requires_zero_native_calls(gateway, calls, error_message):
     root = native_failure(gateway)
     (root / "native-a1.request.json").replace(root / "native-a1.running.json")
     path = root / "native-a1.state.json"
     state = json.loads(path.read_text(encoding="utf-8"))
-    state.update(failure_class="executor", error='LlmError: pi-ai provider "agent2" has no configured model "missing"',
+    state.update(failure_class="executor", error=error_message,
         retry_at=0, retry_after=0, native_tool_calls=calls, pending_approval_ids=[], pending_approvals=[])
     path.write_text(json.dumps(state), encoding="utf-8")
     before = path.read_bytes()

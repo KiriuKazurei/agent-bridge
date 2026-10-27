@@ -10,6 +10,8 @@
   {"message":"429 rate_limit","expected":"rate_limited"},
   {"message":"LlmError: 503: service unavailable","expected":"transport"},
   {"message":"provider does not support reasoning effort high","expected":"configuration"},
+  {"message":"LlmError: no adapter registered for provider \"auto\"","expected":"configuration"},
+  {"message":"tool process exited 1: no adapter registered for provider \"auto\"","expected":"executor"},
   {"message":"tool process exited 1","expected":"executor"},
   {"message":"LlmError: 429: {\"type\":\"rate_limit_exceeded\",\"reset_at\":1792853776000}","expected":"rate_limited","now":1792840181,"retry_at":1792853776,"retry_after":13595},
   {"message":"429 rate_limit reset_at=1792853776","expected":"rate_limited","now":1792840181,"retry_at":1792853776,"retry_after":13595},
