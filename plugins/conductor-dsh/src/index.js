@@ -26,6 +26,7 @@ import { ConductorDshService } from './service.js';
 import { registerTools } from './tools.js';
 import { registerCommand } from './commands.js';
 import { registerApi } from './api.js';
+import { NativeSessionOperations } from './native-sessions.js';
 import { bridgeError, describeError, nowSec, readJson } from './util.js';
 
 export { classifyFailure, nativeProgress } from './executor.js';
@@ -44,7 +45,7 @@ const PACKAGE_ROOT = path.resolve(HERE, '..');
 const REVISION_FILES = ['src/index.js', 'src/config.js', 'src/identity.js', 'src/catalog.js', 'src/discovery.js',
   'src/mailbox.js', 'src/executor.js', 'src/approval.js', 'src/mcp.js', 'src/control.js', 'src/operations.js',
   'src/diagnostics.js', 'src/service.js', 'src/tools.js', 'src/commands.js', 'src/api.js', 'src/health.js',
-  'src/util.js', 'approval-client.mjs'].map(file => path.join(PACKAGE_ROOT, file));
+  'src/util.js', 'src/native-sessions.js', 'approval-client.mjs'].map(file => path.join(PACKAGE_ROOT, file));
 
 /**
  * Activate one instance. Startup order follows the specification: verify the
@@ -110,7 +111,8 @@ export async function apply(ctx, rawConfig) {
       onEvent: (type, payload) => { for (const client of controls.values()) void client.outbox.append({ type, payload }).catch(() => {}); },
     });
     controls.set(binding.key, control);
-    executions.set(binding.key, { binding, mailbox, control, executor });
+    const nativeSessions = new NativeSessionOperations({ ctx, binding });
+    executions.set(binding.key, { binding, mailbox, control, executor, nativeSessions });
     // Reconcile before claiming anything new: a restart never re-dispatches.
     const reconciled = await executor.reconcile();
     if (reconciled.length) logger.warn(`conductor-dsh: reconciled ${reconciled.length} claimed attempt(s) in ${binding.root}`);
@@ -247,10 +249,13 @@ export async function apply(ctx, rawConfig) {
   tick.unref?.();
   base.timers.push(tick);
   async function heartbeat() {
-    for (const [key, { executor, mailbox, control }] of executions) {
+    for (const [key, { executor, mailbox, control, nativeSessions }] of executions) {
       executor.controlState = control?.state?.() ?? null;
       try {
-        await executor.pump({ capabilities: service.capabilities });
+        await nativeSessions.pump();
+        const advertised = [...service.capabilities];
+        if (ctx.get('sessionPersistence') && ctx.get('sessions')) advertised.push('native_sessions.v1');
+        await executor.pump({ capabilities: advertised });
       } catch (error) {
         logger.warn(`conductor-dsh heartbeat: ${describeError(error)}`);
         continue;
@@ -339,7 +344,7 @@ export async function apply(ctx, rawConfig) {
         project_path: cwd,
         cwd,
         role: binding ? (binding.bound.dsh_parent_session === agent.id ? 'execution_parent' : 'other') : 'other',
-        state: pending.ids.length ? 'awaiting_approval' : (activeAttempts.length ? 'working' : 'idle'),
+        state: pending.ids.length ? 'awaiting_approval' : agent.status === 'running' ? 'working' : agent.status === 'idle' ? 'idle' : 'unknown',
         bindable: Boolean(binding),
         blocked_reason: binding ? null : 'not an initialized Conductor project',
         active_attempt_ids: activeAttempts,
@@ -382,8 +387,9 @@ export async function apply(ctx, rawConfig) {
     mcp.closed = true;
     await mcp.dispose().catch(error => logger.warn(`conductor-dsh mcp dispose: ${describeError(error)}`));
     approvals.dispose();
-    for (const { executor, mailbox, control } of executions.values()) {
+    for (const { executor, mailbox, control, nativeSessions } of executions.values()) {
       await executor.stop().catch(() => {});
+      await nativeSessions.dispose().catch(() => {});
       await control?.stop?.().catch(() => {});
       await mailbox.clearPresence().catch(() => {});
     }

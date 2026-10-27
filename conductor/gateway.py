@@ -245,6 +245,8 @@ class Gateway:
             self.workspaces.preflight()
             adapter = self.registry.executor_for(executor_ref)
             frozen = self._frozen_route(task_id) if executor_ref == "dsh:desktop" else None
+            if executor_ref == "dsh:desktop" and not frozen:
+                self._assert_session_bridge()
             if hasattr(adapter, "preflight"):
                 adapter.preflight(frozen) if frozen else adapter.preflight()
             token = uuid.uuid4().hex
@@ -647,6 +649,15 @@ class Gateway:
         return {"provider": self.config.dsh_provider, "model": self.config.dsh_model,
                 "parent_session_id": self.config.dsh_session_id, "reasoning_effort": self.config.dsh_reasoning_effort,
                 "config_revision": self.config.revision}
+
+    def _assert_session_bridge(self):
+        marker = self.ledger.root / 'session-bridge.json'
+        if not marker.exists():
+            return
+        binding = json.loads(marker.read_text(encoding='utf-8'))
+        if (self.context.host != 'codex' or self.context.session_id != binding.get('codex_session_id')
+                or self.config.dsh_session_id != binding.get('native_session_id')):
+            raise ConductorError('session_bridge_mismatch', '当前主控不是桌面所选 Codex 会话，或 DSH 路由已变化；请重新选择会话桥接')
 
     def _frozen_route(self, task_id: str) -> dict | None:
         attempt = self.ledger.latest_attempt(task_id)

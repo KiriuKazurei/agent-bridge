@@ -1,6 +1,6 @@
-# 跨 Harness 会话迁移：格式调查与转换器基础
+# 原生会话发现、选择桥接与会话迁移
 
-日期：2026-10-26。开发基线：`365b40a` 之后的工作区。当前交付是**离线转换器基础**，不是已实现原生续聊的声明；没有写入用户原生会话目录或调用模型。
+更新：2026-10-27。开发前快照：本地提交 `dd53c9e`。当前支持原生 Codex / DSH 会话发现、桌面选择桥接和 Codex → DSH 原生历史导入；保留原离线转换器。不会因导入或桥接发送模型请求。原生格式/持久化验证与当前正在运行的 DSH 插件是否已重载分开报告，最新结论见 [TESTING.md](TESTING.md)。
 
 ## 1. 用户目标与交付级别
 
@@ -12,8 +12,8 @@
 |---|---|---|
 | 只读识别 | 判断格式、版本、会话/分支、消息与不支持项 | 已有初版；仅支持下表明确范围 |
 | 上下文交接 | 转为统一记录与可读交接材料，让目标在新会话理解背景 | 已有离线导出；需要人工检查与自行交给目标 |
-| 原生历史导入 | 目标会话将旧 user/assistant/tool 历史作为自己的历史展示并恢复 | 尚未实现与验证 |
-| 原生继续执行 | 目标按正确工作区、工具、模型、权限继续新一轮 | 尚未联调；绝不因为导入自动启动 |
+| 原生历史导入 | 目标会话将旧历史作为自己的历史展示并恢复 | Codex → DSH 已实现；user/assistant 保留角色，工具降为历史文字；原生 V4 reader 与持久化回读已验证 |
+| 原生继续执行 | 目标按正确工作区、工具、模型、权限继续新一轮 | 导入后可在 DSH 选择新会话，或在 Conductor 选择它作为执行父会话；新模型轮次仍需用户发起，未做模型质量验收 |
 
 不能用一段摘要或一个能解析的 JSON 文件宣称“原生迁移完成”。不迁移运行中的进程、沙箱授权、未完成审批、账号凭据、MCP 连接或模型私有推理状态。会话历史不包含文件系统快照，代码与未提交改动必须另行核对。
 
@@ -106,9 +106,17 @@ role 为 user/assistant/reference/tool_call/tool_result。工具保留 name/call
 
 Codex 的 event_msg 与 response_item 不能同时当成两次对话；只消费后者。遇到 compaction 给出原生 reader 必需的警告，不宣称归档顺序等于当前模型有效上下文。Claude 按 parentUuid 回溯指定分支，缺父节点、循环、多 session、重复 UUID 均拒绝。DSH 对可理解的 surface replacement 更新消息投影，归档保留被覆盖记录；未知必需事件或不支持的替换拒绝，不静默跳过。
 
-## 5. 后续原生导入设计
+## 5. 原生发现与 DSH 导入实现
 
-### 目标适配器合同（尚未实现）
+### Magpie 参考与边界
+
+已阅读 [dsh.go](https://github.com/yetone/magpie/blob/main/internal/sessions/dsh.go)、[codex_discovery.go](https://github.com/yetone/magpie/blob/main/internal/sessions/codex_discovery.go)、Windows 文件标识补充、[carry.go](https://github.com/yetone/magpie/blob/main/internal/sessions/carry.go) 和 [carry_convert.go](https://github.com/yetone/magpie/blob/main/internal/sessions/carry_convert.go)。参考原生目录发现、最新 generation、变化缓存、源只读、新建目标及源快照复用机制。上游当前转换表是 Codex ↔ Claude，没有 Codex → DSH writer；本项目自行接通 DSH 原生 API。[来源及 MIT 声明](../third_party/magpie/README.md)。
+
+`conductor/native_sessions.py` 从 CODEX_HOME / DSH_HOME（默认用户主目录下 `.codex` / `.dsh`）读取会话，不依赖 Conductor 的历史登记。Codex 优先只读 SQLite threads；索引不可用时从 rollout header 发现，状态从白名单生命周期事件读取。首次最多读取 8 MiB 尾部，后续按已读位置和文件指纹增量追踪；缺少起始事件或证据过期显示 unknown。DSH 只取每个目录最新逻辑 generation，再以修改时间选相同代次；Python 3.14 标准库可读取 zstd header。列表不输出对话正文，默认仅当前项目，迁移来源可主动勾选其他项目。
+
+连接页合并原生发现与当前插件/MCP 观测，原生会话存在不等于 MCP 在线。已登记 Codex 的即时项目校验优先于列表缓存，防止跨项目或旧缓存反向抬升状态。DSH 在线执行状态来自每个 Agent 自己的 status/审批，而非项目中其他任务。
+
+### 目标适配器合同
 
 每个 Harness 应提供 discover → export_snapshot → validate_import → create_imported_session → open/resume 五种明确能力；不能只用一个 supports_migration 布尔值掩盖差别。
 
@@ -120,9 +128,24 @@ Codex 的 event_msg 与 response_item 不能同时当成两次对话；只消费
 
 ### Codex → DSH
 
-优先由单一 DSH 集成插件接收经过确认的归一化资料，使用目标安装版 Session/Agent API 创建会话，并挂载用户选定的 preset、cwd 和模型。不直接手拼压缩 generation。若目标只能把交接材料作为一条新 user message 接入，产品必须标为“上下文接力”，不能显示“完整历史已迁移”。
+桌面先复用原转换器预览并锁定源 SHA-256，再向项目 `.conductor/dsh/session-operations/` 发布独立操作。插件 `src/native-sessions.js` 使用 `ctx.agents.create/resume`、standard preset 和当前项目 cwd；逐条建立闭合的 V4 turn/step，保留 user/assistant，工具转换为 assistant 历史文字，来源 system/developer 转为 recall 参考。不会拼接压缩文件或迁移执行权。源指纹写入 ignorable provenance record，同一源快照/目标项目复用目标 ID；已存在目标通过原生 stat/resume 恢复，不再次创建。
 
-完整历史导入还需处理 turn/step 闭合、sourceEventSeqs、surfaceOp、tool call/result、原生 source identity 与 V4 invariant。应先通过 DSH 自己的恢复验证，再测试不发模型的会话打开/历史回读，最后在受控项目里验证用户手动续聊。
+只有原生 flush 成功、独立 persistence reader 回读与 Session 投影一致、消息数及源指纹匹配，才返回 completed。中断操作保留 running/unknown，恢复原目标，不重放创建或发送 prompt。隐藏推理、附件和供应商 replayState 不迁移；compaction 的精确有效上下文、目标上下文预算及用户实际续聊质量仍有边界，不宣称无损搬运整个运行时。
+
+### 桌面 API
+
+原桌面 human token / Origin 拒绝规则沿用。GET 列表不包含正文；下列 POST 仅桌面 human 可调用，plugin/read token 均拒绝。
+
+| 接口 | 行为 |
+|---|---|
+| `GET /api/sessions[?scope=all]` | 原生会话元数据、当前路由与配置 revision |
+| `POST /api/sessions/bridge` | request_id、所选 Codex / DSH session_id、provider/model、expected_revision；发布恢复操作 |
+| `POST /api/sessions/import` | source_path、预览 expected_sha256、request_id；发布 Codex 历史导入 |
+| `POST /api/sessions/operation` | request_id；返回 queued/pending/completed/failed/unknown，以及原生 ID/回读证据 |
+
+桥接必须是当前项目的可绑定根会话；原生回读成功后才改未来任务路由。后台观察器也会完成已经明确授权的桥接，关闭对话框不会遗弃操作。保存 `session-bridge.json`，新 DSH Desktop 派发验证所选 Codex 主控；既有冻结尝试不改。使用原有项目重载信号让 MCP 工作进程在调用边界刷新配置，不关闭 Codex 或重派任务。
+
+当前插件在线却未声明 `native_sessions.v1` 时，提交立即报告需在 DSH 重载插件，不把旧进程的心跳当作新功能已就绪。
 
 ### Claude Code → Codex
 
@@ -132,13 +155,13 @@ Codex 的 event_msg 与 response_item 不能同时当成两次对话；只消费
 
 ## 6. UI 流程与接入边界
 
-会话迁移作为左侧导航的独立分页，不塞进原任务 dispatch 或模型配置，也不放在右侧栏。沿用现有原生 Rust/Qt 框架与灰阶 Ant Design 风格；布局候选见 [UI/UX 审视](UI_UX_REVIEW.md)。顶部选择文件、来源、目标和分支并检查；中间全宽标签提供只读消息预览与兼容性/损失说明；底部固定导出及产物动作。不会显示“恢复成功”或自动启动目标会话。
+会话迁移仍是独立分页：顶部原生会话列表（或手动文件）、来源、目标和分支，中间全宽预览及损失报告，底部“生成交接包 / 导入到 DSH”。“连接与设置 → 选择会话桥接”提供两端原生会话及明确 provider/model。表单请求期间禁用输入，错误和未确认状态保持可见。
 
 1. **来源**：选择 Harness、项目与会话；手动文件或原生导出二选一。多分支必须明确选择。
 2. **检查**：显示可用能力、来源版本、源切点、当前/目标工作区、模型差异和不能迁移的项目。
 3. **预览**：左右对照角色/消息与损失项，可展开工具历史和完整名称；默认不上传、不自动摘要。
-4. **生成**：当前版本导出离线包；原生 writer 通过验证前不显示“在目标继续”。
-5. **继续**：未来需拿到真实目标会话、打开回执和绑定一致性，再明确向用户提供该动作。
+4. **生成**：可导出离线包；Codex → DSH 还可创建目标原生历史。
+5. **继续**：仅在持久化回读通过后显示目标会话 ID，用户可在 DSH 选择它，或回连接页桥接；不自动请求模型。
 
 迁移不改变任务 owner_brain_id，不转移账本写权限；主控任务交接仍走现有 handoff。把一次迁移当成新任务或取消旧执行，都需要各自的明确动作。
 
@@ -146,6 +169,6 @@ Codex 的 event_msg 与 response_item 不能同时当成两次对话；只消费
 
 测试责任归属：[tests/test_session_transfer.py](../tests/test_session_transfer.py)，使用项目原 pytest 入口。它长期负责跨 Harness 消息转换合同；没有为本次任务另建 runner。覆盖来源识别、工具配对、混合内容顺序、Claude 分支、DSH replacement/归档、未知结构、坏行、只读性、凭据模式替换、显式截断、输出拒绝覆盖及 CLI 不打印对话。
 
-本轮先观察缺少转换器的失败，再实现；另观察内容顺序与异常元数据失败后修正。定向 **14 passed**。真实 Qt 审视、CLI schema 导出和转换器测试分别记录，彼此不代替原生恢复验收。无原生会话写入、无模型调用。全量检查与已知插件测试失败的最新结果统一见 [TESTING.md](TESTING.md)。
+原离线转换器、原生目录/长轮次/项目隔离/幂等及桥接回执都纳入现有 test_session_transfer；权限/状态继续由 test_panel 负责。Node 模拟宿主与可选本机原生模块检查共用 desktop-plugin.test.mjs，未新建独立 suite/runner，未复制真实聊天为 fixture。最新结果、入口及产物见 [TESTING.md](TESTING.md)。
 
-后续按顺序完成：DSH 插件 snapshot/import 能力 → 目标原生 reader 验证 → 明确续聊动作与受控实机验收。Claude 现场样本、附件复制、压缩日志原生导出、分支/compaction 的精确恢复和目标上下文预算计算仍未验收。
+剩余边界：正在运行的旧插件必须重载；真实用户对话的人工续聊验收、Claude 现场样本、附件复制、DSH 压缩日志的完整反向导出、分支/compaction 精确恢复和目标上下文预算尚未验收。

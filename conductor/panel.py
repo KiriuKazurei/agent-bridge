@@ -22,6 +22,7 @@ from conductor.mcp_reload import host_homes, reload_registered_mcp
 from conductor.runtime import request_project_restart
 from conductor.session_transfer import read_session, inspect_transfer, export_transfer, TransferError
 from conductor.connections import connection_snapshot, probe_connection
+from conductor.native_sessions import discover_sessions, queue_import, queue_bridge, operation_status, reconcile_session_operations
 
 
 def _session_transfer(gateway, operation, data):
@@ -146,6 +147,15 @@ def create_server(gateway, port: int = 0, token: str | None = None, *, desktop=F
                         return self.send(200, {"approvals": gateway.approvals.list()})
                     if parsed.path == "/api/connections":
                         return self.send(200, connection_snapshot(gateway))
+                    if parsed.path == "/api/sessions":
+                        result = discover_sessions(gateway.context.project_path, all_projects=parse_qs(parsed.query).get('scope') == ['all'])
+                        result['config_revision'] = gateway.config.revision
+                        result['route'] = {'provider': gateway.config.dsh_provider, 'model': gateway.config.dsh_model,
+                                           'dsh_session_id': gateway.config.dsh_session_id}
+                        marker = gateway.ledger.root / 'session-bridge.json'
+                        selected = json.loads(marker.read_text(encoding='utf-8')) if marker.exists() else {}
+                        result['route']['codex_session_id'] = selected.get('codex_session_id', '') if selected.get('native_session_id') == gateway.config.dsh_session_id else ''
+                        return self.send(200, result)
                     if parsed.path == "/api/state":
                         graph = gateway.graph_get()
                         approval_items = gateway.approvals.list()
@@ -182,7 +192,8 @@ def create_server(gateway, port: int = 0, token: str | None = None, *, desktop=F
             role = self.role(self.headers.get("Authorization", ""))
             route = urlparse(self.path).path
             expected = "human" if route in {"/api/approvals/decide", "/api/runtime/restart", "/api/runtime/reload",
-                "/api/session-transfers/inspect", "/api/session-transfers/export", "/api/connections/probe"} else "plugin"
+                "/api/session-transfers/inspect", "/api/session-transfers/export", "/api/connections/probe",
+                "/api/sessions/import", "/api/sessions/bridge", "/api/sessions/operation"} else "plugin"
             if not desktop or role != expected:
                 return self.send(403, {"error": "approval_scope_rejected"})
             try:
@@ -200,7 +211,19 @@ def create_server(gateway, port: int = 0, token: str | None = None, *, desktop=F
                     # Only reads heartbeat files; do not block task/approval observation while waiting.
                     return self.send(200, probe_connection(gateway, target=data.get('target', 'dsh:desktop'), session_id=data.get('session_id')))
                 with lock:
-                    if route in {"/api/session-transfers/inspect", "/api/session-transfers/export"}:
+                    if route == '/api/sessions/import':
+                        if set(data) != {'source_path', 'expected_sha256', 'request_id'}:
+                            raise ValueError('expected source_path, expected_sha256 and request_id')
+                        result = queue_import(gateway, **data)
+                    elif route == '/api/sessions/bridge':
+                        if set(data) != {'request_id', 'codex_session_id', 'dsh_session_id', 'provider', 'model', 'expected_revision'}:
+                            raise ValueError('invalid bridge selection fields')
+                        result = queue_bridge(gateway, **data)
+                    elif route == '/api/sessions/operation':
+                        if set(data) != {'request_id'}:
+                            raise ValueError('expected request_id')
+                        result = operation_status(gateway, data['request_id'], apply_bridge=True)
+                    elif route in {"/api/session-transfers/inspect", "/api/session-transfers/export"}:
                         result = _session_transfer(gateway, route.rsplit("/", 1)[-1], data)
                     elif route in {"/api/runtime/restart", "/api/runtime/reload"}:
                         if set(data) != {"request_id"}:
@@ -265,6 +288,7 @@ def main(argv=None):
             try:
                 with lock:
                     gateway._sync_all()
+                    reconcile_session_operations(gateway)
             except Exception as exc:
                 print(f"observer: {exc}", flush=True)
 

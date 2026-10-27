@@ -10,6 +10,38 @@ from urllib.error import HTTPError
 import pytest
 
 from conductor.panel import create_server
+
+
+def test_native_session_http_lists_unregistered_and_limits_mutations_to_human(tmp_path, monkeypatch):
+    from tests.conftest import native_session_homes as native_homes
+    from tests.conftest import make_project, make_gateway
+    project = make_project(tmp_path); gateway = make_gateway(project)
+    native_homes(tmp_path, monkeypatch, project)
+    server, token, _ = create_server(gateway, desktop=True)
+    thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
+    base = f'http://127.0.0.1:{server.server_port}'
+    def call(method, route, auth, data=None):
+        request = Request(base + route, data=json.dumps(data).encode() if data is not None else None, method=method,
+                          headers={'Authorization': 'Bearer ' + auth, 'Content-Type': 'application/json'})
+        with urlopen(request, timeout=5) as response: return json.load(response)
+    try:
+        catalog = call('GET', '/api/sessions', token)
+        assert len(catalog['sessions']) == 2
+        snapshot = call('GET', '/api/connections', token)
+        assert any(s['session_id'] == 'codex-demo' for a in snapshot['agents'] for s in a.get('sessions', []))
+        assert any(s['session_id'] == 'session-native' for a in snapshot['agents'] for s in a.get('sessions', []))
+        gateway.configure({'dsh_session_id': 'session-native'})
+        (gateway.ledger.root / 'session-bridge.json').write_text(json.dumps({'codex_session_id':'codex-demo','native_session_id':'session-native'}), encoding='utf-8')
+        assert call('GET', '/api/sessions', token)['route']['codex_session_id'] == 'codex-demo'
+        for auth in (token, server.plugin_token):
+            with pytest.raises(HTTPError) as error:
+                call('POST', '/api/sessions/import', auth, {})
+            assert error.value.code == 403
+        with pytest.raises(HTTPError) as error:
+            call('POST', '/api/sessions/import', server.human_token, {'source_path': 'relative'})
+        assert error.value.code == 400
+    finally:
+        server.shutdown(); server.server_close(); thread.join(timeout=5)
 from tests.conftest import chain_plan, pending_native_approval
 
 

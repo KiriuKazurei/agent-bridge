@@ -6,7 +6,7 @@
 
 DSH 单插件整合的目标职责、模型目录与选择、原生审批、MCP 生命周期及新增接口草案见 [DSH_PLUGIN_SPEC.md](DSH_PLUGIN_SPEC.md)；草案中的新增协议不表示当前运行时已经支持。
 
-跨 Harness 会话转换的格式调查、当前离线交接包与原生恢复边界见 [SESSION_MIGRATION.md](SESSION_MIGRATION.md)；整体布局审视和迁移入口的视觉探索见 [UI_UX_REVIEW.md](UI_UX_REVIEW.md)。
+原生 Codex / DSH 会话发现、桌面选择桥接、Codex → DSH 原生历史导入及离线交接边界见 [SESSION_MIGRATION.md](SESSION_MIGRATION.md)。发现直接读取原生存储；创建/恢复经 DSH 插件的独立持久操作队列和原生 API，回读确认后才报告完成，不把它混入任务派发或转移原任务归属。整体布局审视和迁移入口的视觉探索见 [UI_UX_REVIEW.md](UI_UX_REVIEW.md)。
 
 核心边界：
 

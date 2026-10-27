@@ -42,6 +42,6 @@ Agent 树为主控 → 按 session ID 分组的子 Agent → 任务，执行尝�
 窗口使用同背景色的自定义顶区，三个窗口按钮贴紧右上角。现有 smoke 同时输出 chrome.json、chrome-restored.png 和 close.json，实际点击最大化/还原/最小化按钮，检查 Windows 拖动/缩放命中与最大化工作区；`--smoke-close-ms` 经关闭按钮正常退出窗口。正常交互时保留系统应用名称供任务切换使用。
 
 
-2026-10-26 组合布局：导航参考选定草图 1、Agent 栏参考草图 3、工作区参考草图 2。任务使用水平切换条，中央执行时间线/依赖/原始记录与右侧摘要分离；窄窗以标签保持可读。左侧会话迁移支持人工选择文件、检查、预览和离线包导出；原生续聊尚未接入。`--smoke-transfer <合成 JSONL 绝对路径>` 可在既有 smoke 中检查真实预览和导出，输出 migration.json/migration.png；应只在隔离项目使用，产物落该项目 `.conductor/session-transfers/`。
+2026-10-26 组合布局：导航参考选定草图 1、Agent 栏参考草图 3、工作区参考草图 2。任务使用水平切换条，中央执行时间线/依赖/原始记录与右侧摘要分离；窄窗以标签保持可读。会话迁移支持原生会话选择、人工文件、检查预览、离线导出及 Codex → DSH 原生导入。`--smoke-transfer <合成 JSONL 绝对路径>` 在原 smoke 中检查选择器、预览/导出与原生导入按钮，输出 migration.json/migration.png；应只在隔离项目使用，导出落该项目 `.conductor/session-transfers/`。桥接对话框的两端会话选择由同一 smoke 读取原生夹具检查，额外输出 native-bridge-picker.png；这些 GUI 检查不会点击真实导入/桥接。原生持久化回读由现有 Node 合同测试负责。
 
 连接与设置提供“连接状态 / 运行与配置”标签。连接状态采用两列品牌图标、名称、圆点和会话计数；点击 Harness 查看会话，单击读详情、双击展开。被动观察 DSH/MCP 心跳，Codex 另只读原生轮次的执行/完成/中止事件；选中 Codex 可点击“验证 Codex 状态”。只有登记/历史但无证据时保留未验证；桥接调用与模型执行分别显示，不调用模型。原 GUI smoke 输出 connections.json/connections.png，有 Codex 登记时自动覆盖 Codex 主动验证；完整说明和测试范围见 docs/WORKBENCH.md、docs/TESTING.md。品牌图标来源与许可证位于 qt/icons/brands，部署时保留。

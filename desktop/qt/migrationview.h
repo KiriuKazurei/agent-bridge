@@ -7,6 +7,10 @@ class MigrationView : public QWidget {
     QString sourcePath, outputPath, operationId;
     QJsonObject inspected;
     QComboBox *sourceHarness = new QComboBox, *targetHarness = new QComboBox;
+    QComboBox *nativeSources = new QComboBox;
+    QPushButton *refreshNative = new QPushButton("刷新原生会话"), *importNative = new QPushButton("导入到 DSH");
+    QCheckBox *allProjects = new QCheckBox("其他项目");
+    QString nativeOperationId;
     QLineEdit *leaf = new QLineEdit;
     ElidedLabel *fileName = new ElidedLabel, *filePath = new ElidedLabel, *output = new ElidedLabel;
     QLabel *status = new QLabel, *counts = new QLabel;
@@ -25,8 +29,12 @@ class MigrationView : public QWidget {
     void inspectSource();
     void exportSource();
     void fail(const QJsonObject &result);
+    void loadNativeSources();
+    void importSource();
+    void pollImport();
+    void showEvent(QShowEvent *event) override;
 public:
     explicit MigrationView(QWidget *parent = nullptr);
-    std::function<void(QByteArray, QJsonObject, std::function<void(QJsonObject)>)> request;
+    std::function<void(QByteArray, QByteArray, QJsonObject, std::function<void(QJsonObject)>)> request;
     void runSmoke(const QString &source, std::function<void(QJsonObject)> done);
 };

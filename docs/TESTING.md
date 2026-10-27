@@ -1,5 +1,21 @@
 # 测试与验收
 
+## 2026-10-27 原生会话发现、选择桥接与 Codex → DSH 导入
+
+开发前工作区已提交为 `dd53c9e`。维护现有 `test_session_transfer`、`test_panel`、`desktop-plugin.test.mjs` 和原 Qt smoke；原生目录夹具归并到 conftest，没有新增独立 suite/runner，没有把真实聊天复制为 fixture。原离线转换、权限、项目隔离、旧轮次隔离和业务状态机覆盖保留。
+
+- 完整入口：设置 `TEMP/TMP=.run-data/tests/0.2.0/node-temp`，并以 `CONDUCTOR_DSH_NATIVE_MODULES=.run-data/research/dsh-native/node_modules` 启用现有 Node suite 的可选原生模块检查；运行 `.venv/Scripts/python.exe -m pytest -q -p no:cacheprovider --tb=short --basetemp .run-data/tests/0.2.0/native-accepted-final`。最终 **220 passed、2 skipped**（143.13 秒）；两个跳过项仍为既有可选门禁，Node 原生模块检查实际启用。HTTP 测试需允许本机环回套接字；受限沙盒的 WinError 10013 不视为产品失败或通过。
+- Node 原生格式检查使用安装版 DSH 0.2.1-rc.2 的真实 Session、JSONL persistence 和 Windows 原生锁实现；只读提取必要依赖到忽略的研究目录（42 个包，约 10 MiB），未安装外部依赖、改写应用二进制或调用模型。验证 V4 surface/turn/step、provenance、落盘、独立回读和重新构造 Session；模拟宿主还覆盖 stat 返回 undefined、Cordis 可选服务须通过 get() 获取、重复导入不重建。
+- Release Qt/Rust 构建与部署通过。沿用 `--smoke-transfer`，在同一隔离项目检查 1500×940 和 960×760：14 项迁移检查全部为 true，包括原生来源选择器、预览后导入按钮启用、按钮在窗口内、全宽预览及原导出；连接检查通过并实际打开桥接选择器，Codex/DSH 各 1 个合成原生候选。已查看宽、窄 migration.png、connections.png 和 native-bridge-picker.png。图片/JSON 位于 `.run-data/ui/0.2.0/native-sessions/{wide,narrow}/`。GUI smoke 不点击真实导入或桥接；真实链路单独验证如下。
+- 真实项目 1500×940 的同一 GUI smoke 也通过，实际可见 8 个任务、无待审批，桥接选择器列出 54 个 Codex / 5 个可绑定 DSH 根会话；原生目录里的子会话不混入根会话选择。证据位于该目录 `real/`，已查看实际选择器截图。重新打开时，Codex 与 DSH 两端都会回读已保存选择；HTTP 合同覆盖此行为。
+- 本机只读发现初次为 52 个 Codex / 5 个 DSH，会话列表不依赖主控登记；当前聊天原生状态 working。修复了 1 MiB 尾部漏掉长轮次开始的实际问题，现为首次有界 8 MiB、后续增量追踪；初次约 1 秒，缓存约 0.27 秒。原生导入验收后目录含 2 个新增合成 DSH 会话，后续统计还会随用户会话变化。
+- 真实 DSH 验收：Conductor 插件已经重载并声明 `native_sessions.v1`。合成历史 `native-acceptance.jsonl` 的 4 条消息导入到 `session-conductor-5bfca4b5eb46bf84b06221a7876f62bb`；插件重载后经真实 resume、flush、独立 persistence reader 回读通过。另一段 2 条合成历史新建到 `session-conductor-acedcdb1c9f8de7b2afb54801443daf8`，重复导入返回同一目标。两者均为 V4、在原生目录可发现且在 DSH 实时会话列表可选，回执 native_verified/native_readback=true、automatic_execution=false。证据：`live-import-native-readback.json`、`live-import-fresh.json`。
+- 真实桥接验收经桌面 human HTTP：选择当前 Codex 和原配置 DSH 父会话 `session-41799b4b-3aee-478e-b493-3213f80894de`，完成原生恢复回读、保存选定主控及未来路由、发出项目 MCP 调用边界重载信号。验收后恢复原选择标记；config.toml 字节保持不变，无任务 owner/原执行路由迁移。证据：`live-bridge.json`。未发起模型请求、原生工具或审批。
+- 保留的失败及修复依据：开发前完整门禁 206 passed、2 skipped、6 failed（1 项旧模拟宿主缺新增依赖，5 项受限环回权限）；中间原生目录缓存曾反向抬升已经失去项目绑定的 Codex 状态，4 项旧隔离测试复现后修正为新鲜的注册会话探测优先。实机首次导入误把 stat 空值当作存在，随后暴露直接读取未注入 sessions 属性；分别补入现有 Node 合同，修复为显式检查返回值和 ctx.get('sessions')。早期 `live-import*.json` 失败/unknown 记录保留，不能用此前模拟或格式绿灯替代实机结果。
+- 运行维护：只临时切换 Conductor 行以重载插件，每次原样恢复最新 profile；发现一处无关 name 更新时停止使用旧备份，另存新快照保留用户改动。期间核验到 DSH 主进程已退出，未发现当日新增崩溃报告；重新启动原安装版继续验证，不推断退出原因。profile 私有备份和临时诊断脚本仅在忽略的 `.run-data/packages/native-session-runtime/`，不可提交或对外分发。
+
+工具历史作为文字参考，隐藏推理、附件、凭据/授权不跨 Harness 迁移。导入和原生恢复已验证；用户亲自续聊的主观接受度、真实模型质量、全部 compaction/附件的无损恢复未计为通过。新能力及接口见 [SESSION_MIGRATION.md](SESSION_MIGRATION.md)。
+
 ## 2026-10-26 Codex 连接与原生运行状态补全
 
 复用 `test_panel` / `test_mcp_stdio` 与原 GUI smoke。先观察 6 项功能缺失失败，再实现 MCP worker 的独立实例心跳、关闭离线与 Codex 原生事件读取；另先复现旧轮次完成事件把新轮次误判为空闲，再按 turn_id 修正。无新增 suite 或 runner，转换器、DSH 插件和业务状态机未改。

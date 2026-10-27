@@ -12,6 +12,7 @@ class ConnectionView : public QWidget {
     QLabel *observation = new QLabel, *verification = new QLabel, *sessionHeading = new QLabel;
     QProgressBar *progress = new QProgressBar;
     QPushButton *refresh = new QPushButton("刷新状态"), *probe = new QPushButton("验证 DSH 连接");
+    QPushButton *bridge = new QPushButton("选择会话桥接");
     QJsonObject snapshot;
     QString selected, selectedHarness = "dsh";
     bool busy = false;
@@ -19,6 +20,7 @@ class ConnectionView : public QWidget {
     void render();
     void showDetail();
     void verify();
+    void selectBridge();
 public:
     explicit ConnectionView(QWidget *parent = nullptr);
     std::function<void(QByteArray, QByteArray, QJsonObject, std::function<void(QJsonObject)>)> request;

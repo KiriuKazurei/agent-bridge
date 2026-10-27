@@ -343,15 +343,15 @@ class Window : public ChromeWindow {
                                     QTimer::singleShot(100, this, [this]() {
                                         const int previous = navigation->currentRow(); navigation->setCurrentRow(PageSettings);
                                         grab().save(smokeOutput + "/connections.png"); navigation->setCurrentRow(previous);
+                                        if (!smokeTransferSource.isEmpty()) {
+                                            navigation->setCurrentRow(PageMigration);
+                                            migration->runSmoke(smokeTransferSource, [this](const QJsonObject &result) {
+                                                QFile file(smokeOutput + "/migration.json"); file.open(QIODevice::WriteOnly); file.write(QJsonDocument(result).toJson());
+                                                QTimer::singleShot(100, this, [this]() { grab().save(smokeOutput + "/migration.png"); });
+                                            });
+                                        }
                                     });
                                 });
-                                if (!smokeTransferSource.isEmpty()) {
-                                    navigation->setCurrentRow(PageMigration);
-                                    migration->runSmoke(smokeTransferSource, [this](const QJsonObject &result) {
-                                        QFile file(smokeOutput + "/migration.json"); file.open(QIODevice::WriteOnly); file.write(QJsonDocument(result).toJson());
-                                        QTimer::singleShot(100, this, [this]() { grab().save(smokeOutput + "/migration.png"); });
-                                    });
-                                }
                             });
                         });
                     });
@@ -447,7 +447,7 @@ public:
         config->setTextInteractionFlags(Qt::TextSelectableByMouse); config->setObjectName("muted"); contentLayout->addWidget(config);
         summary->setObjectName("summary"); summary->setWordWrap(true);
         pages->addWidget(workbench); pages->addWidget(migration);
-        migration->request = [this](QByteArray route, QJsonObject body, std::function<void(QJsonObject)> done) { request("POST", route, body, done); };
+        migration->request = [this](QByteArray method, QByteArray route, QJsonObject body, std::function<void(QJsonObject)> done) { request(method, route, body, done); };
         table(requirements, {"需求", "状态", "需求 ID"})->setColumnWidth(0, 400); pages->addWidget(requirements);
         table(edges, {"上游任务", "关系", "下游任务"})->setColumnWidth(0, 350); edges->setColumnWidth(1, 100); pages->addWidget(edges);
         auto *approvalPage = new QWidget; auto *approvalLayout = new QVBoxLayout(approvalPage); approvalLayout->setContentsMargins(0, 0, 0, 0);
@@ -507,6 +507,7 @@ int main(int argc, char **argv) {
     Runtime runtime(bridge_open(project.toUtf8().constData(), python.toUtf8().constData(), source.toUtf8().constData(), &error), bridge_close);
     if (!runtime) { const QString message = QString::fromUtf8(error); bridge_free(error); QMessageBox::critical(nullptr, "连接失败", message + "\n请查看 .conductor/desktop.stderr.log"); return 1; }
     Theme::apply(app);
+    qApp->setProperty("smokeOutput", parser.value("smoke-output"));
     Window window(runtime, parser.value("smoke-output"), parser.isSet("smoke-restart"), parser.isSet("smoke-reload"), parser.value("smoke-transfer"));
     const auto requestedSize = parser.value("window-size").split('x');
     if (requestedSize.size() == 2 && requestedSize[0].toInt() >= 960 && requestedSize[1].toInt() >= 640)

@@ -16,6 +16,7 @@
   },
   "modules": {
     "discovery": { "path": "src/discovery.js", "capabilities": ["sessions.v1"] },
+    "native_sessions": { "path": "src/native-sessions.js", "capabilities": ["native_sessions.v1"] },
     "catalog": { "path": "src/catalog.js", "capabilities": ["models.v1"] },
     "executor": { "path": "src/executor.js", "capabilities": ["execution.mailbox.v1"] },
     "approval": { "path": "src/approval.js", "capabilities": ["approvals.v1"] },

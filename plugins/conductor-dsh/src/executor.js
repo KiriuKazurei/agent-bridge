@@ -163,6 +163,8 @@ export class Executor {
         const effective = events.filter(event => event.type === 'request/header').at(-1)?.data?.header?.config;
         nativeMeta = {
           ...nativeMeta, ...nativeProgress(events), native_session_id: agent.id,
+          effective_options: effective ? { provider: effective.provider ?? null, model: effective.model ?? null,
+            reasoning_effort: effective.reasoningEffort ?? null } : null,
           effective_route: effective ? {
             provider: effective.provider ?? null, model: effective.model ?? null,
             reasoning_effort: effective.reasoningEffort ?? null,
@@ -312,7 +314,10 @@ export class Executor {
     try {
       const sessions = this.ctx.agents.list()
         .filter(agent => agent.session.header.cwd && path.resolve(agent.session.header.cwd) === this.project)
-        .map(agent => ({ session_id: agent.id, cwd: agent.session.header.cwd }));
+        .map(agent => ({ session_id: agent.id, cwd: agent.session.header.cwd,
+          state: this.approvals.pendingOf(agent.id).ids.length ? 'awaiting_approval'
+            : agent.status === 'running' ? 'working' : agent.status === 'idle' ? 'idle' : 'unknown',
+          native_parent_session_id: agent.session.header.parentSession ?? null }));
       this.budget.prune();
       await this.mailbox.publishPresence({
         sessions, capabilities, projects: [...this.budget.projects],
@@ -363,6 +368,17 @@ export class Executor {
    */
   async reconcile() {
     const found = [];
+    // Route cooldowns survive activation, including standalone historical state
+    // files whose original claimed request has already been retired.
+    for (const file of (await this.mailbox.entries()).filter(name => name.endsWith('.state.json'))) {
+      const state = await readJson(path.join(this.mailbox.root, file));
+      if (!state?.error || state.status !== 'failed' || state.drained !== true) continue;
+      const fact = classifyFailure(state.error);
+      if (['rate_limited', 'model_busy'].includes(fact.failure_class)) {
+        this.budget.remember({ provider: state.provider, model: state.model,
+          retry_at: Math.max(state.retry_at ?? 0, fact.retry_at ?? 0) });
+      }
+    }
     for (const file of await this.mailbox.entries()) {
       if (!file.endsWith('.running.json')) continue;
       const attempt = file.slice(0, -'.running.json'.length);

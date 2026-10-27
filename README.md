@@ -4,6 +4,8 @@ Codex 或 Cursor 聊天负责计划与独立验收，DSH Desktop 和 Herdr 中�
 
 实现版本 **0.2.0**。当前工程/契约验证与尚未完成的真实 Harness 验收分别见 [测试说明](docs/TESTING.md)。未连接的执行端会明确报不可用。
 
+原生桌面可直接发现 Codex / DSH 会话：“连接与设置 → 选择会话桥接”选择两端会话和执行模型；“会话迁移”选择原生 Codex 会话、检查预览后“导入到 DSH”。导入使用 DSH 原生 Session/Persistence API，保留源文件，不自动请求模型。正在运行的旧 DSH 插件需先重载。能力、Magpie 参考及边界见 [会话迁移](docs/SESSION_MIGRATION.md)。
+
 ```powershell
 .\.venv\Scripts\python.exe -m pip install -e '.[dev]'
 .\scripts\start-panel.ps1
@@ -24,4 +26,4 @@ Codex 或 Cursor 聊天负责计划与独立验收，DSH Desktop 和 Herdr 中�
 - [父 Agent skill](skills/conductor-parent/SKILL.md)：`$conductor-parent` 指导计划完成后派发、跟踪原尝试和独立验收；[子 Agent skill](skills/conductor-worker/SKILL.md)：`$conductor-worker` 指导接单、执行和 JSON 汇报。两个目录可独立复制到支持本地 skill 的 Harness；不能发现子 skill 时，父 skill 提供随任务发送的执行引导。
 - [父子通信标准](docs/AGENT_PROTOCOL.md)：可直接参考的计划、派发、等待、任务信封、完整/未完成交付、验收和审批模板。维护后运行 `python scripts/sync-agent-skills.py` 更新两个 skill 的合同副本，`--check` 只检查漂移。
 
-独立 worktree 以已提交 HEAD 为基线；检测到未提交或未跟踪源码时拒绝派发，需明确选择 shared 串行或由用户准备提交基线，不覆盖原目录工作。桥接可在自己创建的任务分支保存结果，不自动合并、推送或清理用户分支。当前项目已绑定用户选择的 DSH 会话与 `agent2 / ds-4.1-f`；原生文件、默认沙箱 PowerShell、取消、并行和依赖集成已完成真实验收。其他项目需要自行配置会话与模型。子会话权限审批的展示限制见测试说明；Pi 实机联调按用户要求暂缓。
+独立 worktree 以已提交 HEAD 为基线；检测到未提交或未跟踪源码时拒绝派发，需明确选择 shared 串行或由用户准备提交基线，不覆盖原目录工作。桥接可在自己创建的任务分支保存结果，不自动合并、推送或清理用户分支。当前会话与模型以各项目的 `.conductor/config.toml` 为准；原生文件、默认沙箱 PowerShell、取消、并行和依赖集成的既有验收见测试说明。其他项目需要自行选择会话与模型。子会话权限审批的展示限制见测试说明；Pi 实机联调按用户要求暂缓。

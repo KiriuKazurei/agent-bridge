@@ -8,6 +8,7 @@ import time
 from conductor.workbench import _native_binding
 from conductor.controller_presence import read_controller_presence
 from conductor.codex_status import native_codex_status
+from conductor.native_sessions import discover_sessions
 
 HEARTBEAT_TTL = 10
 
@@ -137,6 +138,41 @@ def connection_snapshot(gateway, *, now=None):
                        "evidence_ttl_seconds": ttl, "probe_supported": True,
                        "harness": brain["host"], "session_id": brain["session_id"],
                        "sessions": [session], "detail": detail})
+    # Native discovery does not depend on an MCP registration or a loaded DSH agent.
+    cached = getattr(gateway, '_native_session_catalog', None)
+    if cached is None or time.monotonic() - cached[0] >= 2:
+        cached = (time.monotonic(), discover_sessions(gateway.context.project_path))
+        gateway._native_session_catalog = cached
+    native_codex = []
+    known = {(item.get('harness', 'dsh'), session['session_id'])
+             for item in agents for session in item.get('sessions', [])}
+    for item in cached[1]['sessions']:
+        harness, sid = item['harness'], item['session_id']
+        if (harness, sid) in known:
+            if harness == 'codex':
+                continue  # Its fresh, project-scoped native probe is authoritative.
+            for group in agents:
+                if group.get('harness', 'dsh') != harness:
+                    continue
+                for existing in group.get('sessions', []):
+                    if existing['session_id'] == sid:
+                        existing['native_source'] = item['source']
+                        existing['title'] = item['title'] or existing.get('title', '')
+                        existing['native_verified'] = True
+                        if existing.get('state') in {'', 'unknown', None}:
+                            existing['state'] = item['state']
+            continue
+        session = {**item, 'tasks': [], 'last_seen': None, 'bound': harness == 'dsh' and sid == gateway.config.dsh_session_id,
+                   'connection_status': 'unverified', 'native_verified': True}
+        session.pop('path', None)  # Detailed source paths live in the explicit picker.
+        if harness == 'dsh':
+            agents[1]['sessions'].append(session)
+        else:
+            native_codex.append(session)
+    if native_codex:
+        agents.append({'id': 'codex:native', 'label': 'Codex', 'kind': 'controller', 'harness': 'codex',
+                       'status': 'observed', 'source': 'codex_native_store', 'last_seen': None,
+                       'probe_supported': True, 'detail': '已发现原生会话；连接和执行状态按会话证据显示', 'sessions': native_codex})
     return {"checked_at": now, "heartbeat_ttl_seconds": HEARTBEAT_TTL, "agents": agents}
 
 
@@ -172,8 +208,9 @@ def probe_connection(gateway, *, target='dsh:desktop', session_id=None, timeout=
 def _probe_controller(gateway, target, session_id, timeout):
     started = time.time()
     def matching(snapshot):
-        return [item for item in snapshot['agents'] if item.get('harness') == target
-                and (session_id is None or item.get('session_id') == session_id)]
+        return [{**item, 'session_id': session['session_id'], 'sessions': [session]}
+                for item in snapshot['agents'] if item.get('harness') == target
+                for session in item.get('sessions', []) if session_id is None or session['session_id'] == session_id]
     before = matching(connection_snapshot(gateway))
     baseline = {item['id']: item.get('last_seen') or 0 for item in before}
     confirmed, method = False, 'observe_controller_heartbeat'

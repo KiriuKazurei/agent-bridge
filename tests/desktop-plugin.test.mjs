@@ -7,17 +7,125 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { pathToFileURL } from 'node:url';
 
 registerHooks({ resolve(specifier, context, next) {
   const sources = {
-    '@deepseek-ai/schemastery': 'const s=()=>({default(){return this}});export default {object:v=>v,string:s,number:s,boolean:s};',
+    '@deepseek-ai/schemastery': 'const s=()=>({default(){return this}});export default {object:v=>v,string:s,number:s,boolean:s,union:s,array:s,dict:s};',
     '@deepseek-ai/dsh-session': 'export const SessionId=x=>x;',
+    '@deepseek-ai/dsh-scope': 'export const createScope=ctx=>({ctx,dispose:async()=>{}});export const scopeOf=()=>undefined;',
+    '@deepseek-ai/dsh-mcp-client': 'export const name="mcp-client",inject=[],Config={};export const apply=()=>{};',
     '@deepseek-ai/dsh-llm': 'export const createUserMessage=x=>x;'
   };
   return specifier in sources ? { url: 'data:text/javascript,' + encodeURIComponent(sources[specifier]), shortCircuit: true } : next(specifier, context);
 } });
-const { apply, classifyFailure, nativeProgress } = await import('../plugins/conductor-dsh/src/index.js');
+const { apply: applyPlugin, classifyFailure, nativeProgress } = await import('../plugins/conductor-dsh/src/index.js');
 const { connectApprovalBridge } = await import('../plugins/conductor-dsh/approval-client.mjs');
+
+// Shared reduced native Host. Management services added in v0.3 are local mocks;
+// execution fixtures below still own the actual agent handles and event logs.
+async function apply(ctx, config) {
+  const originalGet = ctx.get?.bind(ctx);
+  const originalLlm = originalGet?.('llm');
+  const llm = { listProviders: () => [{ id: 'p' }], listModels: () => [], resolveModelInfo: () => ({}), ...originalLlm };
+  const presets = originalGet?.('agentPresets') ?? { mount: async () => {} };
+  ctx.get = name => name === 'llm' ? llm : name === 'agentPresets' ? presets : undefined;
+  ctx.tools ??= { register: () => () => {}, schemas: () => [] };
+  ctx.commands ??= { register: () => () => {} };
+  const listeners = new Map();
+  ctx.on ??= (name, fn) => { const list = listeners.get(name) ?? []; list.push(fn); listeners.set(name, list); return () => { list.splice(list.indexOf(fn), 1); }; };
+  const createAgent = ctx.agents.create.bind(ctx.agents);
+  ctx.agents.create = async options => {
+    const handle = await createAgent(options);
+    handle.agent.session.id ??= handle.agent.id;
+    const on = handle.agent.ctx?.on.bind(handle.agent.ctx);
+    if (on) handle.agent.ctx.on = (name, fn) => on(name, (...args) => { for (const listener of listeners.get(name) ?? []) listener(...args); return fn(...args); });
+    return handle;
+  };
+  ctx.inject ??= () => {};
+  const projects = new Set([config.project, ...(config.projects ?? []), ...ctx.agents.list().map(agent => agent.session.header.cwd)].filter(Boolean));
+  for (const project of projects) {
+    const file = path.join(project, '.conductor/config.toml');
+    await fs.mkdir(path.dirname(file), { recursive: true });
+    await fs.writeFile(file, 'default_executor = "dsh:desktop"\n', { flag: 'wx' }).catch(error => { if (error.code !== 'EEXIST') throw error; });
+  }
+  return applyPlugin(ctx, config);
+}
+
+test('native session import preserves roles and makes tools historical without dispatch', async () => {
+  const { buildImportSeed, NativeSessionOperations } = await import('../plugins/conductor-dsh/src/native-sessions.js');
+  const messages = [{ id: 'u', role: 'user', text: '问题' }, { id: 'a', role: 'assistant', text: '回答' },
+    { id: 'c', role: 'tool_call', name: 'exec_command', call_id: 'x', text: 'dangerous command' }];
+  const seed = buildImportSeed(messages);
+  assert.deepEqual(seed.filter(x => x.type === 'user/message').map(x => x.data.role), ['user']);
+  assert.equal(seed.filter(x => x.type === 'assistant/message').length, 2);
+  assert.equal(seed.filter(x => x.type === 'tool/call').length, 0);
+  assert.ok(JSON.stringify(seed).includes('dangerous command'));
+  assert.deepEqual(seed.map(x => x.seq), seed.map((_, i) => i));
+  const project = await fs.mkdtemp(path.join(os.tmpdir(), 'conductor-session-import-'));
+  const root = path.join(project, '.conductor/dsh/session-operations'); await fs.mkdir(root, { recursive: true });
+  const calls = [], agents = new Map();
+  let durable = null;
+  const sessionsService = { flush: async session => { durable = session.snapshotEvents(); return true; } };
+  const ctx = { get: key => key === 'sessions' ? sessionsService : key === 'sessionPersistence' ? { stat: async () => durable ? {} : undefined,
+    open: async () => ({ read: async () => ({ events: durable }), close: async () => {} }) } : ({ mount: async () => {} }), agents: {
+    get: id => agents.get(id), resume: async () => { throw Error('not found'); },
+    create: async options => {
+      calls.push(options); const agent = { id: options.sessionId, session: { header: { cwd: project }, snapshotEvents: () => options.seed },
+        dispatch: () => assert.fail('import must not send a prompt') };
+      agents.set(agent.id, agent); return { agent, dispose: async () => {} };
+    } } };
+  Object.defineProperty(ctx, 'sessions', { get() { throw Error('cannot get property "sessions" without inject'); } });
+  const service = new NativeSessionOperations({ ctx, binding: { root: project, mailbox: path.dirname(root), role: 'consumer', bound: {} } });
+  const request = { version: 1, request_id: 'import-test', cwd: project, operation: 'import_codex', native_session_id: 'session-import-test', source: {sha256:'snapshot',session_id:'codex'}, messages };
+  await fs.writeFile(path.join(root, 'import-test.request.json'), JSON.stringify(request));
+  await service.pump(); await service.pump();
+  const receipt = JSON.parse(await fs.readFile(path.join(root, 'import-test.result.json'), 'utf8'));
+  assert.equal(receipt.status, 'completed'); assert.equal(receipt.native_verified, true);
+  assert.equal(calls.length, 1); assert.ok(durable.length > 0);
+  assert.equal(receipt.automatic_execution, false);
+  assert.equal(receipt.native_session_id, 'session-import-test');
+  await fs.writeFile(path.join(root, 'repeat-test.request.json'), JSON.stringify({...request, request_id:'repeat-test'}));
+  await service.pump();
+  assert.equal(JSON.parse(await fs.readFile(path.join(root, 'repeat-test.result.json'), 'utf8')).status, 'completed');
+  assert.equal(calls.length, 1);
+});
+
+test('installed DSH validates, persists and restores imported history', { skip: !process.env.CONDUCTOR_DSH_NATIVE_MODULES }, async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'conductor-native-store-'));
+  // A separate process uses the real packaged dependencies, without mock hooks.
+  const code = `
+    import assert from 'node:assert/strict';
+    const modules = process.env.CONDUCTOR_DSH_NATIVE_MODULES;
+    const { pathToFileURL } = await import('node:url');
+    const load = name => import(pathToFileURL(modules + '/@deepseek-ai/' + name + '/lib/index.js').href);
+    const { Session, SESSION_FORMAT_VERSION } = await load('dsh-session');
+    const { Context } = await load('cordis');
+    const persistencePlugin = await load('dsh-session-persistence-jsonl');
+    const { buildImportSeed } = await import(${JSON.stringify(new URL('../plugins/conductor-dsh/src/native-sessions.js', import.meta.url).href)});
+    const messages = [{id:'u',role:'user',text:'原生问题'}, {id:'a',role:'assistant',text:'原生回答'}, {id:'tool',role:'tool_result',text:'历史结果'}];
+    const session = Session.create('session-native-contract', buildImportSeed(messages, Date.now(), {sha256:'native-source',session_id:'source'}), {id:'session-native-contract', version:SESSION_FORMAT_VERSION, createdAt:Date.now(), isSeeded:false, cwd: ${JSON.stringify(root)}});
+    assert.equal(session.header.version, SESSION_FORMAT_VERSION);
+    const ctx = new Context();
+    const fiber = ctx.plugin(persistencePlugin, {root: ${JSON.stringify(root)}, compression:'none'});
+    await fiber;
+    const store = ctx.get('sessionPersistence');
+    try {
+      const writer = await store.create(session.header);
+      await writer.append(session.snapshotEvents()); await writer.flush(); await writer.close();
+      const reader = await store.open(session.id, 'read');
+      const {events} = await reader.read(); const header = reader.header; await reader.close();
+      const restored = Session.create(session.id, events, header);
+      assert.deepEqual(restored.snapshotEvents(), session.snapshotEvents());
+      assert.equal(events.filter(e=>e.type==='assistant/message').length,2);
+      assert.ok(!events.some(e=>e.type==='tool/call'));
+      console.log(JSON.stringify({native_version:SESSION_FORMAT_VERSION, events:events.length, durable_readback:true}));
+    } finally { await fiber.dispose(); }
+  `;
+  const result = spawnSync(process.execPath, ['--input-type=module', '-e', code], { encoding: 'utf8', windowsHide: true, timeout: 20000 });
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.ok(result.stdout.includes('"durable_readback":true'));
+});
 
 test('Python and native plugin use the shared failure classification corpus', async () => {
   const cases = JSON.parse(await fs.readFile(new URL('./fixtures/failure-cases.json', import.meta.url), 'utf8'));

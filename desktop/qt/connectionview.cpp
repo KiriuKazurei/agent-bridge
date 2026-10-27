@@ -33,7 +33,8 @@ ConnectionView::ConnectionView(QWidget *parent) : QWidget(parent) {
     auto *layout = new QVBoxLayout(this); layout->setContentsMargins(0, 10, 0, 0); layout->setSpacing(10);
     auto *heading = new QLabel("Agent 连接状态"); heading->setObjectName("taskHeading"); layout->addWidget(heading);
     auto *toolbar = new QHBoxLayout; observation->setObjectName("muted"); observation->setWordWrap(true); toolbar->addWidget(observation, 1);
-    toolbar->addWidget(refresh); toolbar->addWidget(probe); layout->addLayout(toolbar);
+    toolbar->addWidget(refresh); toolbar->addWidget(probe); toolbar->addWidget(bridge); layout->addLayout(toolbar);
+    connect(bridge, &QPushButton::clicked, this, [this]() { selectBridge(); });
     auto *help = new QLabel("自动观察连接心跳；Codex 同时读取原生轮次状态。点击 Harness 后可验证对应连接，不调用模型或派发任务。");
     help->setWordWrap(true); help->setObjectName("muted"); layout->addWidget(help);
     harnessGrid->setContentsMargins(0, 4, 0, 4); harnessGrid->setHorizontalSpacing(18); harnessGrid->setVerticalSpacing(6);
@@ -158,7 +159,7 @@ void ConnectionView::showDetail() {
         QStringList lines{"会话：" + id, "所属 Harness：" + stateName(group.value("status").toString()) + " · " + group.value("detail").toString(),
             "当前状态：" + agents->currentItem()->text(1), "执行状态：" + agents->currentItem()->text(2),
             "证据来源：" + (item.value("source") == "plugin_heartbeat" ? QString("当前项目插件心跳") : item.value("source") == "mcp_heartbeat" ? QString("已绑定的 MCP 连接心跳")
-                : item.value("source") == "codex_native_events" ? QString("Codex 原生轮次事件") : item.value("source") == "ledger_history" ? QString("历史执行记录（不能证明当前在线）") : QString("主控身份登记（不能证明当前在线）")),
+                : item.value("source") == "codex_native_events" ? QString("Codex 原生轮次事件") : item.value("source").toString().endsWith("_native_store") ? QString("本地原生会话存储") : item.value("source") == "ledger_history" ? QString("历史执行记录（不能证明当前在线）") : QString("主控身份登记（不能证明当前在线）")),
             "目录：" + (item.value("cwd").toString().isEmpty() ? QString("未提供") : item.value("cwd").toString()),
             "最近上报：" + timestamp(item.value("last_seen"))};
         if (item.contains("runtime_source")) {
@@ -181,13 +182,73 @@ void ConnectionView::showDetail() {
         const auto scroll = detail->verticalScrollBar()->value(); detail->setPlainText(lines.join("\n")); detail->verticalScrollBar()->setValue(scroll); break;
     }
 }
+void ConnectionView::selectBridge() {
+    if (!request) return;
+    auto *dialog = new QDialog(this); dialog->setObjectName("nativeBridgeDialog"); dialog->setAttribute(Qt::WA_DeleteOnClose); dialog->setWindowTitle("选择原生会话桥接"); dialog->resize(720, 380);
+    auto *body = new QVBoxLayout(dialog); auto *form = new QFormLayout;
+    auto *codex = new QComboBox, *dsh = new QComboBox; auto *provider = new QLineEdit, *model = new QLineEdit;
+    for (auto *combo : {codex, dsh}) { combo->setMinimumWidth(0); combo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon); }
+    codex->setAccessibleName("Codex 原生会话"); dsh->setAccessibleName("DSH 原生会话"); provider->setAccessibleName("DSH Provider"); model->setAccessibleName("DSH Model");
+    codex->setObjectName("bridgeCodexSession"); dsh->setObjectName("bridgeDshSession");
+    form->addRow("Codex 会话", codex); form->addRow("DSH 会话", dsh); form->addRow("Provider", provider); form->addRow("Model", model); body->addLayout(form);
+    auto *message = new QLabel("正在读取当前项目的原生会话…"); message->setWordWrap(true); message->setTextFormat(Qt::PlainText); body->addWidget(message); body->addStretch();
+    auto *actions = new QDialogButtonBox(QDialogButtonBox::Close); auto *save = actions->addButton("桥接所选会话", QDialogButtonBox::ActionRole); save->setObjectName("primary"); save->setEnabled(false);
+    body->addWidget(actions); connect(actions, &QDialogButtonBox::rejected, dialog, &QDialog::close);
+    QPointer<QDialog> guard(dialog);
+    request("GET", "/api/sessions", {}, [this, guard, codex, dsh, provider, model, message, save](const QJsonObject &catalog) {
+        if (!guard) return;
+        if (catalog.contains("error")) { message->setText("会话读取失败 · " + catalog.value("message").toString()); return; }
+        for (const auto &value : catalog.value("sessions").toArray()) {
+            const auto item = value.toObject(); if (!item.value("bindable").toBool()) continue;
+            auto *combo = item.value("harness") == "codex" ? codex : dsh;
+            const auto id = item.value("session_id").toString();
+            const auto label = item.value("title").toString() + " · " + id; combo->addItem(label, id);
+            combo->setItemData(combo->count() - 1, label, Qt::ToolTipRole);
+        }
+        const auto route = catalog.value("route").toObject(); provider->setText(route.value("provider").toString()); model->setText(route.value("model").toString());
+        const int bound = dsh->findData(route.value("dsh_session_id").toString()); if (bound >= 0) dsh->setCurrentIndex(bound);
+        const int controller = codex->findData(route.value("codex_session_id").toString()); if (controller >= 0) codex->setCurrentIndex(controller);
+        const auto revision = catalog.value("config_revision").toString();
+        save->setEnabled(codex->count() > 0 && dsh->count() > 0);
+        message->setText("仅列出当前项目的根会话。桥接会恢复所选 DSH 会话并保存未来任务路由；已有任务与审批继续保持原归属。不会自动发送模型请求。");
+        connect(save, &QPushButton::clicked, guard, [this, guard, codex, dsh, provider, model, message, save, revision]() {
+            if (!guard || provider->text().trimmed().isEmpty() || model->text().trimmed().isEmpty()) { message->setText("请选择会话并填写 Provider 和 Model。"); return; }
+            const auto id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+            save->setEnabled(false); codex->setEnabled(false); dsh->setEnabled(false); provider->setEnabled(false); model->setEnabled(false);
+            message->setText("正在恢复所选 DSH 原生会话…");
+            QJsonObject args{{"request_id", id}, {"codex_session_id", codex->currentData().toString()}, {"dsh_session_id", dsh->currentData().toString()},
+                {"provider", provider->text().trimmed()}, {"model", model->text().trimmed()}, {"expected_revision", revision}};
+            request("POST", "/api/sessions/bridge", args, [this, guard, message, id](const QJsonObject &result) {
+                if (!guard) return;
+                if (result.contains("error")) { message->setText("桥接未保存 · " + result.value("message").toString()); return; }
+                auto *timer = new QTimer(guard); timer->setInterval(1500);
+                connect(timer, &QTimer::timeout, guard, [this, guard, message, id, timer]() {
+                    timer->stop();
+                    request("POST", "/api/sessions/operation", {{"request_id", id}}, [guard, message, id, timer](const QJsonObject &receipt) {
+                        if (!guard) return;
+                        if (receipt.contains("error")) {
+                            const auto error = receipt.value("error");
+                            message->setText("桥接未保存 · " + (error.isObject() ? error.toObject().value("message").toString() : receipt.value("message").toString())); return;
+                        }
+                        if (receipt.value("bridge_saved").toBool()) { message->setText("桥接已保存 · " + receipt.value("native_session_id").toString() + "\nDSH 原生回读通过；未来任务使用所选会话和模型。"); return; }
+                        if (receipt.value("status") == "failed" || receipt.value("status") == "unknown") { message->setText("结果待检查 · " + id); return; }
+                        message->setText("等待 DSH 插件处理 · " + id + "\n操作已保存；请保持 DSH 及新版 Conductor 插件运行。"); timer->start();
+                    });
+                });
+                timer->start();
+            });
+        });
+    });
+    dialog->show();
+}
 void ConnectionView::verify() {
     if (busy || !request) return;
     busy = true; probe->setEnabled(false); refresh->setEnabled(false); probe->setText("正在验证…");
     progress->show();
     const auto target = selectedHarness == "dsh" ? QString("dsh:desktop") : selectedHarness;
     verification->setText("正在验证 " + selectedHarness + " 的连接与运行状态…");
-    request("POST", "/api/connections/probe", {{"target", target}}, [this, target](const QJsonObject &value) {
+    QJsonObject body{{"target", target}}; if (agents->currentItem() && target != "dsh:desktop") body.insert("session_id", agents->currentItem()->data(0, Qt::UserRole).toString());
+    request("POST", "/api/connections/probe", body, [this, target](const QJsonObject &value) {
         busy = false; probe->setEnabled(true); refresh->setEnabled(true); probe->setText("验证 DSH 连接");
         progress->hide();
         if (value.contains("error")) {
@@ -231,13 +292,29 @@ void ConnectionView::verify() {
             bool iconsReady = true;
             for (const auto &name : {"codex", "cursor", "claude", "dsh"}) iconsReady &= !harnessIcon(name).pixmap(QSize(28, 28), devicePixelRatioF()).isNull();
             const QPoint region = harnesses->mapTo(window(), QPoint());
-            done({{"passive_state_loaded", !snapshot.isEmpty()}, {"harness_tiles_visible", tiles.size() >= 2},
+            QJsonObject checks{{"passive_state_loaded", !snapshot.isEmpty()}, {"harness_tiles_visible", tiles.size() >= 2},
                   {"click_harness_shows_sessions", tileSelection}, {"session_detail_matches_selection", sessionDetail},
                   {"double_click_opens_session_detail", dialogOpened}, {"harness_icons_rendered", iconsReady},
                   {"active_check_completed", value.contains("probe")}, {"controls_reenabled", probe->isEnabled() && refresh->isEnabled()},
                   {"controller_online_status_has_evidence", honestRegistration}, {"no_model_request", value.value("probe").toObject().value("model_request_sent") == false},
                   {"primary_action_within_window", window()->rect().contains(QRect(probe->mapTo(window(), QPoint()), probe->size()))},
-                  {"harness_region", QJsonArray{region.x(), region.y(), harnesses->width(), harnesses->height()}}, {"probe", value.value("probe")}});
+                  {"harness_region", QJsonArray{region.x(), region.y(), harnesses->width(), harnesses->height()}}, {"probe", value.value("probe")}};
+            bridge->click();
+            QTimer::singleShot(1200, this, [this, checks, done]() mutable {
+                auto *dialog = findChild<QDialog *>("nativeBridgeDialog");
+                auto *codex = dialog ? dialog->findChild<QComboBox *>("bridgeCodexSession") : nullptr;
+                auto *dsh = dialog ? dialog->findChild<QComboBox *>("bridgeDshSession") : nullptr;
+                checks.insert("native_bridge_picker_opens", dialog && dialog->isVisible());
+                checks.insert("native_picker_has_both_harnesses", codex && dsh);
+                checks.insert("native_picker_codex_count", codex ? codex->count() : 0);
+                checks.insert("native_picker_dsh_count", dsh ? dsh->count() : 0);
+                if (dialog) {
+                    const auto folder = qApp->property("smokeOutput").toString();
+                    if (!folder.isEmpty()) dialog->grab().save(folder + "/native-bridge-picker.png");
+                    dialog->close();
+                }
+                done(checks);
+            });
         }
     });
 }

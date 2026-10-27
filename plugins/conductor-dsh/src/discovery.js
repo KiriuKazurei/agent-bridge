@@ -137,7 +137,7 @@ export class ProjectRegistry {
   candidates(sessions) {
     const values = new Set();
     for (const session of sessions) {
-      const cwd = session?.header?.cwd;
+      const cwd = session?.session?.header?.cwd ?? session?.header?.cwd;
       if (typeof cwd === 'string' && cwd) values.add(cwd);
     }
     return [...values];

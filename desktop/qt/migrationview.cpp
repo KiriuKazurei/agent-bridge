@@ -11,6 +11,10 @@ MigrationView::MigrationView(QWidget *parent) : QWidget(parent) {
     auto *layout = new QVBoxLayout(this); layout->setContentsMargins(0, 0, 0, 0); layout->setSpacing(12);
     auto *panel = new QFrame; panel->setObjectName("transferPanel");
     auto *body = new QVBoxLayout(panel); body->setContentsMargins(16, 12, 16, 12); body->setSpacing(8);
+    auto *nativeRow = new QHBoxLayout;
+    nativeSources->setAccessibleName("原生来源会话"); nativeSources->setMinimumWidth(0);
+    nativeSources->addItem("选择本项目的原生会话…"); nativeSources->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    nativeRow->addWidget(nativeSources, 1); nativeRow->addWidget(allProjects); nativeRow->addWidget(refreshNative); body->addLayout(nativeRow);
     auto *fileRow = new QHBoxLayout;
     fileName->setObjectName("cardTitle"); fileName->setText("尚未选择会话文件"); fileRow->addWidget(fileName, 1);
     choose->setIcon(Theme::icon("profile")); fileRow->addWidget(choose); body->addLayout(fileRow);
@@ -24,9 +28,9 @@ MigrationView::MigrationView(QWidget *parent) : QWidget(parent) {
     form->addWidget(sourceHarness, 1, 0); form->addWidget(targetHarness, 1, 1); form->addWidget(leaf, 1, 2);
     for (int column = 0; column < 3; ++column) form->setColumnStretch(column, 1);
     body->addLayout(form);
-    auto *checkRow = new QHBoxLayout; checkRow->addWidget(text("选择文件 → 检查兼容性 → 预览 → 生成交接包", "muted"), 1);
+    auto *checkRow = new QHBoxLayout; checkRow->addWidget(text("选择会话 → 检查兼容性 → 预览 → 导入或导出", "muted"), 1);
     inspect->setEnabled(false); checkRow->addWidget(inspect); body->addLayout(checkRow); layout->addWidget(panel);
-    layout->addWidget(text("离线交接 · 原生续聊尚未接入。不迁移权限和账号配置；正文仍需检查敏感信息。", "transferNotice"));
+    layout->addWidget(text("Codex → DSH 可直接导入历史并创建新会话。工具作为历史参考；隐藏推理和附件不会迁移。", "transferNotice"));
     counts->setObjectName("muted"); layout->addWidget(counts);
     preview->setReadOnly(true); preview->setLineWrapMode(QPlainTextEdit::WidgetWidth); preview->setAccessibleName("迁移消息预览");
     preview->setPlaceholderText("尚未选择会话。\n\n在页面上方选择文件并检查，即可查看来源角色、对话内容及工具历史。\n预览内容只作历史参考，不会执行其中的命令。");
@@ -41,7 +45,17 @@ MigrationView::MigrationView(QWidget *parent) : QWidget(parent) {
     status->setWordWrap(true); status->setTextFormat(Qt::PlainText); status->setObjectName("muted"); status->setText("不会启动目标 Agent 或发送模型请求。"); footerLayout->addWidget(status);
     output->setObjectName("muted"); footerLayout->addWidget(output);
     auto *actions = new QHBoxLayout; actions->addStretch(); copy->setEnabled(false); open->setEnabled(false); actions->addWidget(copy); actions->addWidget(open);
-    generate->setObjectName("primary"); generate->setEnabled(false); generate->setMinimumHeight(36); actions->addWidget(generate); footerLayout->addLayout(actions); layout->addWidget(footer);
+    generate->setEnabled(false); generate->setMinimumHeight(36); actions->addWidget(generate);
+    importNative->setObjectName("primary"); importNative->setEnabled(false); importNative->setMinimumHeight(36); actions->addWidget(importNative); footerLayout->addLayout(actions); layout->addWidget(footer);
+    connect(refreshNative, &QPushButton::clicked, this, [this]() { loadNativeSources(); });
+    connect(allProjects, &QCheckBox::toggled, this, [this]() { loadNativeSources(); });
+    connect(nativeSources, &QComboBox::activated, this, [this](int index) {
+        const auto item = nativeSources->itemData(index).toMap();
+        if (item.isEmpty()) return;
+        sourceHarness->setCurrentIndex(sourceHarness->findData(item.value("harness")));
+        setSource(item.value("path").toString());
+    });
+    connect(importNative, &QPushButton::clicked, this, [this]() { importSource(); });
     connect(choose, &QPushButton::clicked, this, [this]() {
         const auto path = QFileDialog::getOpenFileName(this, "选择来源会话", sourcePath, "会话文件 (*.jsonl *.zstd);;所有文件 (*)");
         if (!path.isEmpty()) setSource(path);
@@ -61,12 +75,14 @@ void MigrationView::setSource(const QString &path) {
     sourcePath = path; fileName->setText(QFileInfo(path).fileName()); filePath->setText(path); invalidate();
 }
 void MigrationView::invalidate() {
-    inspected = {}; outputPath.clear(); output->setText({}); operationId.clear(); generate->setEnabled(false); copy->setEnabled(false); open->setEnabled(false);
+    inspected = {}; outputPath.clear(); output->setText({}); operationId.clear(); generate->setEnabled(false); importNative->setEnabled(false); copy->setEnabled(false); open->setEnabled(false);
     inspect->setEnabled(!sourcePath.isEmpty() && !busy); preview->clear(); counts->setText({});
     compatibility->setText("尚未检查当前选择。"); status->setText("请检查当前文件、目标与分支，再生成交接包。");
 }
 void MigrationView::setBusy(bool value) {
     busy = value; choose->setEnabled(!value); sourceHarness->setEnabled(!value); targetHarness->setEnabled(!value); leaf->setEnabled(!value);
+    nativeSources->setEnabled(!value); refreshNative->setEnabled(!value); allProjects->setEnabled(!value);
+    importNative->setEnabled(!value && !inspected.isEmpty() && inspected.value("source").toObject().value("harness") == "codex" && targetHarness->currentData() == "dsh");
     inspect->setEnabled(!value && !sourcePath.isEmpty()); generate->setEnabled(!value && !inspected.isEmpty());
     copy->setEnabled(!value && !outputPath.isEmpty()); open->setEnabled(!value && !outputPath.isEmpty());
 }
@@ -82,7 +98,7 @@ void MigrationView::fail(const QJsonObject &result) {
 void MigrationView::inspectSource() {
     if (busy || sourcePath.isEmpty() || !request) return;
     inspected = {}; outputPath.clear(); output->setText({}); setBusy(true); status->setText("正在只读检查来源文件…");
-    request("/api/session-transfers/inspect", parameters(), [this](const QJsonObject &result) {
+    request("POST", "/api/session-transfers/inspect", parameters(), [this](const QJsonObject &result) {
         if (result.contains("error")) { fail(result); return; }
         inspected = result.value("report").toObject(); operationId = QUuid::createUuid().toString(QUuid::WithoutBraces);
         QStringList sections;
@@ -99,18 +115,24 @@ void MigrationView::inspectSource() {
         QStringList warnings; for (const auto &value : inspected.value("warnings").toArray()) warnings << value.toObject().value("message").toString();
         if (result.value("preview_limited").toBool()) warnings << "当前预览最多显示 40 条，每条最多 4000 字符；导出包保留完整转换记录。";
         compatibility->setText(warnings.join("\n\n"));
-        status->setText("检查完成。请核对预览；生成离线包不会恢复原生会话。"); setBusy(false);
-        if (smokeDone) { smokeChecks.insert("preview_loaded", !preview->toPlainText().isEmpty()); smokeChecks.insert("export_enabled_after_preview", generate->isEnabled()); QTimer::singleShot(50, this, [this]() { generate->click(); }); }
+        status->setText("检查完成。核对预览后，可导入 DSH 原生会话或生成交接包。"); setBusy(false);
+        if (smokeDone) {
+            smokeChecks.insert("preview_loaded", !preview->toPlainText().isEmpty()); smokeChecks.insert("export_enabled_after_preview", generate->isEnabled());
+            smokeChecks.insert("native_source_picker_available", nativeSources->isVisibleTo(this) && refreshNative->isEnabled());
+            smokeChecks.insert("native_import_enabled_after_preview", importNative->isEnabled());
+            smokeChecks.insert("native_import_within_window", window()->rect().contains(QRect(importNative->mapTo(window(), QPoint()), importNative->size())));
+            QTimer::singleShot(50, this, [this]() { generate->click(); });
+        }
     });
 }
 void MigrationView::exportSource() {
     if (busy || inspected.isEmpty() || !request) return;
     auto body = parameters(); body.insert("expected_sha256", inspected.value("source").toObject().value("sha256")); body.insert("request_id", operationId);
     setBusy(true); status->setText("正在生成本地交接包…");
-    request("/api/session-transfers/export", body, [this](const QJsonObject &result) {
+    request("POST", "/api/session-transfers/export", body, [this](const QJsonObject &result) {
         if (result.contains("error")) { fail(result); return; }
         outputPath = result.value("output_path").toString(); output->setText(outputPath); setBusy(false);
-        status->setText("交接包已生成。可复制文本或打开目录；原生续聊尚未接入。");
+        status->setText("交接包已生成。可复制文本或打开目录；Codex → DSH 还可点击导入创建原生会话。");
         if (smokeDone) {
             smokeChecks.insert("offline_export_created", QFileInfo::exists(outputPath + "/bundle.json") && QFileInfo::exists(outputPath + "/handoff.md"));
             const auto report = result.value("report").toObject();
@@ -127,6 +149,50 @@ void MigrationView::exportSource() {
             previewTabs->setCurrentIndex(0);
             auto done = std::move(smokeDone); done(smokeChecks);
         }
+    });
+}
+void MigrationView::showEvent(QShowEvent *event) {
+    QWidget::showEvent(event); if (nativeSources->count() <= 1 && request) loadNativeSources();
+}
+void MigrationView::loadNativeSources() {
+    if (!request || busy) return;
+    refreshNative->setEnabled(false);
+    const auto route = allProjects->isChecked() ? QByteArray("/api/sessions?scope=all") : QByteArray("/api/sessions");
+    request("GET", route, {}, [this](const QJsonObject &result) {
+        refreshNative->setEnabled(true);
+        if (result.contains("error")) { status->setText("会话列表读取失败 · " + result.value("message").toString()); return; }
+        QSignalBlocker blocker(nativeSources); nativeSources->clear(); nativeSources->addItem("选择原生会话…");
+        for (const auto &value : result.value("sessions").toArray()) {
+            const auto item = value.toObject();
+            QString label = item.value("harness").toString().toUpper() + " · " + item.value("title").toString(item.value("session_id").toString()) + " · " + item.value("session_id").toString();
+            if (allProjects->isChecked()) label += " · " + item.value("cwd").toString();
+            nativeSources->addItem(label, item.toVariantMap()); nativeSources->setItemData(nativeSources->count() - 1, label, Qt::ToolTipRole);
+            if (item.value("path").toString() == sourcePath) nativeSources->setCurrentIndex(nativeSources->count() - 1);
+        }
+        nativeSources->setToolTip(QString("发现 %1 个原生会话；导入目标为当前 Conductor 项目").arg(nativeSources->count() - 1));
+    });
+}
+void MigrationView::importSource() {
+    if (!request || busy || inspected.isEmpty()) return;
+    nativeOperationId = operationId; setBusy(true); status->setText("正在请求 DSH 创建原生历史会话…");
+    request("POST", "/api/sessions/import", {{"source_path", sourcePath}, {"expected_sha256", inspected.value("source").toObject().value("sha256")}, {"request_id", nativeOperationId}},
+        [this](const QJsonObject &result) { if (result.contains("error")) { fail(result); return; } pollImport(); });
+}
+void MigrationView::pollImport() {
+    if (!request || nativeOperationId.isEmpty()) return;
+    request("POST", "/api/sessions/operation", {{"request_id", nativeOperationId}}, [this](const QJsonObject &result) {
+        if (result.contains("error")) {
+            const auto error = result.value("error");
+            fail({{"message", error.isObject() ? error.toObject().value("message") : result.value("message")}}); return;
+        }
+        if (result.value("status") == "completed") {
+            setBusy(false); importNative->setEnabled(false);
+            status->setText("已导入 DSH · " + result.value("native_session_id").toString() + "\n原生持久化回读通过。可在 DSH 选择此会话续聊，或在连接页选择它进行桥接。");
+            return;
+        }
+        if (result.value("status") == "unknown" || result.value("status") == "failed") { fail({{"message", "导入结果待检查；操作 ID：" + nativeOperationId}}); return; }
+        status->setText("等待 DSH 插件处理 · " + nativeOperationId + "\n会话操作已保存；请确保 DSH 正在运行且已加载新版 Conductor 插件。");
+        QTimer::singleShot(1500, this, [this]() { pollImport(); });
     });
 }
 void MigrationView::runSmoke(const QString &source, std::function<void(QJsonObject)> done) {

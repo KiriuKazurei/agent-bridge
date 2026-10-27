@@ -3,10 +3,139 @@ import importlib.util
 import json
 import subprocess
 import sys
+import sqlite3
 from pathlib import Path
 
 import pytest
-from tests.conftest import session_transcript as transcript, codex_session_rows as codex_rows
+from tests.conftest import session_transcript as transcript, codex_session_rows as codex_rows, native_session_homes as native_homes
+
+
+def test_native_discovery_reads_unregistered_sessions_and_latest_dsh_generation(tmp_path, monkeypatch):
+    from conductor.native_sessions import discover_sessions
+    project = tmp_path / 'project'; project.mkdir()
+    codex, dsh, path = native_homes(tmp_path, monkeypatch, project)
+    before = path.read_bytes()
+    result = discover_sessions(project)
+    assert {item['harness'] for item in result['sessions']} == {'codex', 'dsh'}
+    assert {item['title'] for item in result['sessions']} == {'原生 Codex', '原生 DSH'}
+    assert 'obsolete' not in {item['session_id'] for item in result['sessions']}
+    assert all(item['state'] == 'unknown' for item in result['sessions'])
+    assert path.read_bytes() == before
+    assert 'tool output' not in json.dumps(result)
+    assert discover_sessions(tmp_path / 'other')['sessions'] == []
+
+
+def test_native_discovery_rejects_index_path_escape_and_detects_appends(tmp_path, monkeypatch):
+    from conductor.native_sessions import discover_sessions
+    project = tmp_path / 'project'; project.mkdir()
+    codex, dsh, path = native_homes(tmp_path, monkeypatch, project)
+    discover_sessions(project)
+    target = next(dsh.glob('sessions/*/*/session.v4.jsonl'))
+    with target.open('a', encoding='utf-8') as stream:
+        stream.write(json.dumps({'type': 'session/title', 'seq': 1, 'time': 2000, 'data': {'title': '新标题'}}) + '\n')
+    assert '新标题' in {item['title'] for item in discover_sessions(project)['sessions']}
+    with sqlite3.connect(codex / 'state_5.sqlite') as db:
+        db.execute('UPDATE threads SET rollout_path=?', (str(tmp_path / 'outside.jsonl'),))
+    assert {item['harness'] for item in discover_sessions(project)['sessions']} == {'dsh'}
+
+
+def test_native_discovery_keeps_long_running_turn_and_expires_activity(tmp_path, monkeypatch):
+    from conductor.native_sessions import discover_sessions
+    from datetime import datetime, timezone
+    import time
+    project = tmp_path / 'project'; project.mkdir()
+    _, _, path = native_homes(tmp_path, monkeypatch, project)
+    stamp = datetime.now(timezone.utc).isoformat()
+    events = [{'type': 'event_msg', 'timestamp': stamp, 'payload': {'type': 'task_started', 'turn_id': 'active'}},
+              {'type': 'response_item', 'payload': {'type': 'message', 'role': 'assistant', 'content': 'x' * (2 * 1024 * 1024)}},
+              {'type': 'event_msg', 'timestamp': stamp, 'payload': {'type': 'item_completed', 'turn_id': 'active'}}]
+    with path.open('a', encoding='utf-8') as stream:
+        stream.write('\n'.join(json.dumps(row) for row in events) + '\n')
+    assert next(x for x in discover_sessions(project)['sessions'] if x['harness'] == 'codex')['state'] == 'working'
+    clock = time.time
+    monkeypatch.setattr('conductor.native_sessions.time.time', lambda: clock() + 121)
+    assert next(x for x in discover_sessions(project)['sessions'] if x['harness'] == 'codex')['state'] == 'unknown'
+
+
+def test_native_import_is_preview_bound_durable_and_idempotent(tmp_path, monkeypatch):
+    from conductor.native_sessions import queue_import, operation_status
+    from tests.conftest import make_project, make_gateway
+    project = make_project(tmp_path)
+    gateway = make_gateway(project)
+    _, _, path = native_homes(tmp_path, monkeypatch, project)
+    bundle = converter().read_session(path)
+    args = dict(source_path=str(path), expected_sha256=bundle['source']['sha256'], request_id='native-demo')
+    one = queue_import(gateway, **args)
+    assert one == queue_import(gateway, **args)
+    assert queue_import(gateway, **{**args, 'request_id': 'native-demo-repeat'})['native_session_id'] == one['native_session_id']
+    assert one['status'] == 'queued'
+    assert operation_status(gateway, 'native-demo')['status'] == 'queued'
+    requests = list((gateway.registry.desktop.root / 'session-operations').glob('*.request.json'))
+    assert len(requests) == 2
+    request = json.loads(requests[0].read_text(encoding='utf-8'))
+    assert request['operation'] == 'import_codex'
+    assert len(request['messages']) == len(bundle['messages'])
+    assert one['automatic_execution'] is False
+    path.write_text(path.read_text(encoding='utf-8') + '{}\n', encoding='utf-8')
+    with pytest.raises(Exception, match='变化|changed'):
+        queue_import(gateway, **{**args, 'request_id': 'changed'})
+
+
+def test_bridge_requires_native_receipt_before_saving_route_and_checks_selected_controller(tmp_path, monkeypatch):
+    from conductor.native_sessions import queue_bridge, operation_status, reconcile_session_operations
+    from tests.conftest import make_project, make_gateway
+    from conductor.errors import ConductorError
+    project = make_project(tmp_path); gateway = make_gateway(project)
+    native_homes(tmp_path, monkeypatch, project)
+    args = dict(request_id='select-demo', codex_session_id='codex-demo', dsh_session_id='session-native',
+                provider='p', model='m', expected_revision=gateway.config.revision)
+    queued = queue_bridge(gateway, **args)
+    assert queued['status'] == 'queued'
+    assert not gateway.config.dsh_session_id
+    root = gateway.registry.desktop.root / 'session-operations'
+    (root / 'select-demo.result.json').write_text(json.dumps({'request_id': 'select-demo', 'native_session_id': 'session-native',
+        'operation': 'bridge', 'status': 'completed', 'native_verified': True, 'native_readback': True}), encoding='utf-8')
+    reconcile_session_operations(gateway)  # A closed UI must not abandon the authorized operation.
+    assert operation_status(gateway, 'select-demo', apply_bridge=True)['bridge_saved']
+    assert gateway.config.dsh_session_id == 'session-native'
+    assert (gateway.ledger.root / 'runtime-restart.json').is_file()
+    assert queue_bridge(gateway, **args)['status'] == 'completed'
+    assert operation_status(gateway, 'select-demo', apply_bridge=True)['bridge_saved']
+    with pytest.raises(ConductorError, match='所选|会话|主控'):
+        gateway._assert_session_bridge()
+    selected = make_gateway(project, session_id='codex-demo')
+    selected._assert_session_bridge()
+
+
+def test_bridge_rejects_missing_native_readback_and_cross_project_selection(tmp_path, monkeypatch):
+    from conductor.native_sessions import queue_bridge, operation_status
+    from tests.conftest import make_project, make_gateway
+    from conductor.errors import ConductorError
+    project = make_project(tmp_path); gateway = make_gateway(project)
+    native_homes(tmp_path, monkeypatch, project)
+    args = dict(request_id='readback', codex_session_id='codex-demo', dsh_session_id='session-native',
+                provider='p', model='m', expected_revision=gateway.config.revision)
+    with pytest.raises(ConductorError, match='不存在|项目'):
+        queue_bridge(gateway, **{**args, 'dsh_session_id': 'foreign'})
+    queue_bridge(gateway, **args)
+    root = gateway.registry.desktop.root / 'session-operations'
+    (root / 'readback.result.json').write_text(json.dumps({'status': 'completed'}), encoding='utf-8')
+    with pytest.raises(ConductorError, match='回读'):
+        operation_status(gateway, 'readback', apply_bridge=True)
+    assert not gateway.config.dsh_session_id
+
+
+def test_native_import_reports_loaded_legacy_plugin_instead_of_waiting_forever(tmp_path, monkeypatch):
+    from conductor.native_sessions import queue_import
+    from tests.conftest import make_project, make_gateway
+    from conductor.errors import ConductorError
+    import time
+    project = make_project(tmp_path); gateway = make_gateway(project)
+    _, _, path = native_homes(tmp_path, monkeypatch, project)
+    root = gateway.registry.desktop.root; root.mkdir(parents=True, exist_ok=True)
+    (root / 'presence.json').write_text(json.dumps({'updated_at':time.time(), 'capabilities':['sessions.v1']}), encoding='utf-8')
+    with pytest.raises(ConductorError, match='重载'):
+        queue_import(gateway, source_path=str(path), expected_sha256=converter().read_session(path)['source']['sha256'], request_id='old-plugin')
 
 
 def converter():

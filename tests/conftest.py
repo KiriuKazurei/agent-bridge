@@ -283,6 +283,24 @@ def session_transcript(tmp_path, rows, name="session.jsonl"):
     return path
 
 
+def native_session_homes(tmp_path, monkeypatch, project):
+    """Shared native metadata homes, never copied from the user's real chats."""
+    import sqlite3
+    codex, dsh = tmp_path / 'codex', tmp_path / 'dsh'
+    codex.mkdir(); dsh.mkdir()
+    monkeypatch.setenv('CODEX_HOME', str(codex)); monkeypatch.setenv('DSH_HOME', str(dsh))
+    rows = codex_session_rows(); rows[0]['payload']['cwd'] = str(project)
+    path = session_transcript(codex, rows)
+    with sqlite3.connect(codex / 'state_5.sqlite') as db:
+        db.execute('CREATE TABLE threads (id TEXT, rollout_path TEXT, cwd TEXT, title TEXT, updated_at INTEGER, archived INTEGER)')
+        db.execute('INSERT INTO threads VALUES (?,?,?,?,?,?)', (rows[0]['payload']['id'], str(path), str(project), '原生 Codex', 100, 0))
+    folder = dsh / 'sessions' / 'project' / 'session-native'; folder.mkdir(parents=True)
+    header = {'type': 'session', 'version': 4, 'id': 'session-native', 'cwd': str(project), 'createdAt': 1000, 'isSeeded': False}
+    session_transcript(folder, [header, {'type': 'session/title', 'seq': 0, 'time': 1000, 'data': {'title': '原生 DSH'}}], 'session.v4.jsonl')
+    session_transcript(folder, [{**header, 'version': 3, 'id': 'obsolete'}], 'session.v3.jsonl')
+    return codex, dsh, path
+
+
 def codex_session_rows():
     return [
         {"type": "session_meta", "payload": {"id": "codex-demo", "cwd": "E:/project", "cli_version": "0.149.1"}},

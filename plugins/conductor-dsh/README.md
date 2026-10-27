@@ -3,6 +3,8 @@
 DSH 侧 Conductor 集成插件。安装一个包、配置一份文档，即可管理本机 Conductor 项目的连接、
 原生执行、原生审批、模型目录，以及 **DSH 自己持有的 Conductor MCP 连接**的生命周期。
 
+原生会话操作模块 `src/native-sessions.js` 消费各项目 `session-operations/` 独立队列：恢复桌面所选的原生 DSH 根会话，或把已预览的 Codex 历史导入新会话。只调用 Agent/Session/Persistence API，不 dispatch prompt；flush 后独立回读，消息/源指纹一致才返回完成。在线宿主具备 sessions/sessionPersistence 时，心跳增加 `native_sessions.v1`。旧进程需要重载插件才获得能力；在线却不支持时桌面会明确要求重载。详见 [会话发现与迁移](../../docs/SESSION_MIGRATION.md)。
+
 需求合同见 [docs/DSH_PLUGIN_SPEC.md](../../docs/DSH_PLUGIN_SPEC.md)，它是本插件行为的唯一依据。
 本 README 只说明**已实现的行为**与**如实降级的边界**。
 
