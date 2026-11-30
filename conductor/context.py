@@ -9,7 +9,7 @@ from pathlib import Path
 
 from conductor.errors import ConductorError
 
-PARENT_HOSTS = ("codex", "cursor", "dsh", "pi", "workbuddy")
+PARENT_HOSTS = ("codex", "cursor", "antigravity", "dsh", "pi", "workbuddy")
 
 
 def project_id_for(path: Path) -> str:

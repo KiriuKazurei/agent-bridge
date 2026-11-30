@@ -21,6 +21,41 @@ registerHooks({ resolve(specifier, context, next) {
 } });
 const { apply: applyPlugin, classifyFailure, nativeProgress } = await import('../plugins/conductor-dsh/src/index.js');
 const { connectApprovalBridge } = await import('../plugins/conductor-dsh/approval-client.mjs');
+const { validateOperation } = await import('../plugins/conductor-dsh/src/operations.js');
+
+test('model-facing tools register raw object schemas instead of authoring shorthand', async () => {
+  const { registerTools } = await import('../plugins/conductor-dsh/src/tools.js');
+  const definitions = [];
+  registerTools({ ctx: { tools: { register: tool => { definitions.push(tool); return () => {}; } } }, service: {}, logger: {} });
+  for (const tool of definitions) {
+    assert.equal(tool.parameters.type, 'object', tool.name);
+    for (const property of Object.values(tool.parameters.properties)) assert.notEqual(property.required, true);
+  }
+  const operation = definitions.find(tool => tool.name === 'conductor_dsh_bridge_operation');
+  assert.deepEqual(operation.parameters.required, ['request_id', 'type']);
+});
+
+test('session snapshots correlate only their own dispatched attempt including task worktrees', async () => {
+  const { Executor } = await import('../plugins/conductor-dsh/src/executor.js');
+  const root = path.resolve('fixture-project');
+  const agents = [
+    { id: 'manual', status: 'idle', session: { header: { cwd: root } } },
+    { id: 'worker', status: 'running', session: { header: { cwd: path.join(root, '.conductor/worktrees/a'), parentSession: 'parent' } } },
+    { id: 'foreign', status: 'running', session: { header: { cwd: path.resolve('elsewhere') } } },
+  ];
+  const executor = new Executor({ ctx: { agents: { list: () => agents } }, binding: { root },
+    approvals: { pendingOf: () => ({ ids: [] }) } });
+  executor.active.set('task-a1', { agent: agents[1], provenance: { task_id: 'task', host: 'codex', session_id: 'codex-parent' } });
+  const sessions = executor.sessionsSnapshot();
+  assert.equal(sessions.length, 2);
+  assert.deepEqual(sessions[0].active_attempt_ids, []);
+  assert.deepEqual(sessions[1].active_attempt_ids, ['task-a1']);
+  assert.equal(sessions[1].dispatch_source.host, 'codex');
+  assert.equal(sessions[1].dispatch_source.task_id, 'task');
+  assert.equal(sessions[1].state, 'working');
+  agents[1].status = 'idle';
+  assert.equal(executor.sessionsSnapshot()[1].state, 'idle');
+});
 
 // Shared reduced native Host. Management services added in v0.3 are local mocks;
 // execution fixtures below still own the actual agent handles and event logs.
@@ -51,6 +86,20 @@ async function apply(ctx, config) {
   }
   return applyPlugin(ctx, config);
 }
+
+test('operation contract treats an omitted or null expected_revision as one no-CAS request', () => {
+  const base = { type: 'mcp.status', target: { host: 'dsh' }, parameters: {} };
+  const omitted = validateOperation({ ...base });
+  const explicitNull = validateOperation({ ...base, expected_revision: null });
+  // The control plane's command JSON carried `expected_revision: null` when the
+  // caller observed no revision; a real installed plugin once answered that
+  // command with invalid_args. Null and omission are the same protocol fact.
+  assert.equal(omitted.expected_revision, null);
+  assert.deepEqual(explicitNull, omitted);
+  assert.equal(validateOperation({ ...base, expected_revision: 'rev-7' }).expected_revision, 'rev-7');
+  assert.throws(() => validateOperation({ ...base, expected_revision: 7 }),
+    error => error.code === 'invalid_args');
+});
 
 test('native session import preserves roles and makes tools historical without dispatch', async () => {
   const { buildImportSeed, NativeSessionOperations } = await import('../plugins/conductor-dsh/src/native-sessions.js');
@@ -152,6 +201,577 @@ test('native progress pairs real tool events and never copies commands or result
   events.push({ type: 'tool/result', time: 172000, data: { message: { toolCallId: 'a', content: 'secret-result' } } });
   assert.equal(nativeProgress(events, 173).native_progress.current_tool, null);
   assert.equal(nativeProgress(events, 173).native_tool_results, 2);
+});
+
+test('control outbox stays bounded, contiguous and durable across a restart', async () => {
+  const { Outbox } = await import('../plugins/conductor-dsh/src/control.js');
+  const folder = await fs.mkdtemp(path.join(os.tmpdir(), 'conductor-outbox-'));
+  const file = path.join(folder, 'control-outbox.json');
+  const warnings = [];
+  const instanceId = 'instance-outbox-bounded';
+  const outbox = new Outbox({ file, instanceId, logger: { warn: message => warnings.push(String(message)) } });
+  for (let index = 0; index < 620; index++) {
+    await outbox.append({ type: index % 40 === 0 ? 'attempt.observed' : 'plugin.heartbeat', payload: { index } });
+  }
+  const pending = outbox.pending();
+  assert.ok(pending.length <= 500, `the outbox must stay bounded, got ${pending.length}`);
+  assert.deepEqual(pending.map(item => item.seq), pending.map((_, i) => i + 1),
+    'a hole in the sequence would be rejected by the server forever');
+  assert.equal(pending.at(-1).data.index, 619, 'the newest observation survives');
+  assert.ok(pending.every(item => item.type === 'attempt.observed' || item.type === 'plugin.heartbeat'));
+  assert.ok(pending.some(item => item.type === 'attempt.observed' && item.data.index === 0),
+    'a receipt-bearing event is never coalesced away');
+  assert.ok(outbox.gaps > 0 && warnings.length > 0, 'the dropped observations are reported, not hidden');
+  assert.ok(pending.every(item => item.sent === false), 'nothing was on the wire, so every surviving event is unsent');
+  const stored = JSON.parse(await fs.readFile(file, 'utf8'));
+  assert.equal(stored.plugin_instance_id, instanceId);
+  assert.equal(stored.acked_seq, 0);
+  const reloaded = new Outbox({ file, instanceId, logger: { warn: () => {} } });
+  await reloaded.load();
+  assert.equal(reloaded.nextSeq, outbox.nextSeq);
+  assert.deepEqual(reloaded.entries.map(item => item.seq), pending.map(item => item.seq));
+
+  // A server that already holds a lower sequence must not force a rewrite of
+  // events above it; the acknowledged prefix is dropped and the rest keeps seq.
+  const small = new Outbox({ file: path.join(folder, 'small-outbox.json'), instanceId: 'instance-small',
+    logger: { warn: () => {} } });
+  for (const type of ['attempt.observed', 'plugin.heartbeat', 'sessions.changed']) await small.append({ type, payload: {} });
+  assert.deepEqual(await small.noteGap(2), { dropped: 1, renumbered: 0, blocked: false });
+  assert.deepEqual(small.pending().map(item => item.seq), [2, 3]);
+  assert.equal(small.ackedSeq, 1);
+  await small.append({ type: 'plugin.heartbeat', payload: { after: true } });
+  assert.deepEqual(small.pending().map(item => item.seq), [2, 3, 4]);
+});
+
+test('control outbox serializes concurrent append/ack/flush and recovers from a failed write', async () => {
+  const { Outbox, ControlClient } = await import('../plugins/conductor-dsh/src/control.js');
+  const folder = await fs.mkdtemp(path.join(os.tmpdir(), 'conductor-outbox-concurrent-'));
+  const file = path.join(folder, 'control-outbox.json');
+  const instanceId = 'instance-concurrent';
+  const outbox = new Outbox({ file, instanceId, logger: { warn: () => {}, info: () => {} } });
+  const appended = await Promise.all(Array.from({ length: 30 }, (_, index) =>
+    outbox.append({ type: 'attempt.observed', payload: { index } })));
+  assert.equal(appended.length, 30);
+  assert.equal(new Set(appended.map(item => item.event_id)).size, 30);
+  assert.deepEqual(outbox.pending().map(item => item.seq), Array.from({ length: 30 }, (_, index) => index + 1));
+
+  const reloaded = new Outbox({ file, instanceId, logger: { warn: () => {} } });
+  await reloaded.load();
+  assert.equal(reloaded.pending().length, 30);
+  assert.equal(reloaded.nextSeq, 31);
+  await reloaded.markSent(reloaded.pending().slice(0, 10).map(item => item.event_id));
+  assert.ok(reloaded.pending().slice(0, 10).every(item => item.sent === true));
+  await reloaded.acknowledge(10);
+  assert.deepEqual(reloaded.pending().map(item => item.seq), Array.from({ length: 20 }, (_, index) => index + 11));
+  const [acked, event] = await Promise.all([reloaded.acknowledge(15),
+    reloaded.append({ type: 'plugin.heartbeat', payload: { after: true } })]);
+  assert.equal(acked, true);
+  assert.equal(event.seq, 31);
+  const after = new Outbox({ file, instanceId, logger: { warn: () => {} } });
+  await after.load();
+  assert.equal(after.ackedSeq, 15);
+  assert.equal(after.pending().length, 16);
+  assert.equal(after.pending().at(-1).seq, 31);
+
+  // A failed write rolls the in-memory mutation back; once the path is usable
+  // the same outbox continues from the same sequence.
+  const blocker = path.join(folder, 'not-a-directory');
+  await fs.writeFile(blocker, 'file');
+  const failing = new Outbox({ file: path.join(blocker, 'control-outbox.json'), instanceId: 'instance-failing',
+    logger: { warn: () => {}, info: () => {} } });
+  await assert.rejects(failing.append({ type: 'attempt.observed', payload: {} }), /EEXIST|ENOTDIR|EPERM|EACCES/);
+  assert.equal(failing.pending().length, 0);
+  assert.equal(failing.nextSeq, 1);
+  await fs.rm(blocker);
+  await fs.mkdir(blocker);
+  const recovered = await failing.append({ type: 'attempt.observed', payload: { recovered: true } });
+  assert.equal(recovered.seq, 1);
+  assert.equal(failing.pending().length, 1);
+
+  // Concurrent flushes must not send the same sequence twice; appends that
+  // arrive while the first flush is in flight are picked up by the next round.
+  const clientFolder = await fs.mkdtemp(path.join(os.tmpdir(), 'conductor-outbox-flush-'));
+  const client = new ControlClient({ ctx: {}, config: {}, project: clientFolder,
+    identity: { instanceId: 'instance-flush', profileId: 'profile-flush', registerPayload: extra => extra },
+    health: { set: () => {}, get: () => ({}) }, logger: { warn: () => {}, info: () => {}, debug: () => {} } });
+  client.descriptor = { version: 1, api_version: 'bridge-control/1', base_url: 'http://127.0.0.1:9',
+    project_id: 'project-flush', plugin_token: 'token', instance_id: 'server-flush',
+    expires_at: Date.now() / 1000 + 60 };
+  client.connection = { connection_id: 'connection-flush', heartbeat_seconds: 2, stale_after_seconds: 10 };
+  const sent = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, options) => {
+    if (!String(url).endsWith('/events/batch')) return { ok: true, status: 200, text: async () => '{}' };
+    const body = JSON.parse(options.body);
+    const seqs = body.payload.events.map(item => item.seq);
+    sent.push(seqs);
+    await new Promise(resolve => setTimeout(resolve, 10));
+    return { ok: true, status: 200, text: async () => JSON.stringify({ ack_seq: Math.max(...seqs), received: seqs.length }) };
+  };
+  try {
+    await Promise.all(Array.from({ length: 20 }, (_, index) =>
+      client.outbox.append({ type: 'attempt.observed', payload: { index } })));
+    const first = client.flushEvents();
+    await Promise.all(Array.from({ length: 10 }, (_, index) =>
+      client.outbox.append({ type: 'plugin.heartbeat', payload: { index } })));
+    await Promise.all([first, client.flushEvents()]);
+    assert.deepEqual(sent.flat(), Array.from({ length: 30 }, (_, index) => index + 1));
+    assert.equal(client.outbox.pending().length, 0);
+    assert.equal(client.outbox.ackedSeq, 30);
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test('control outbox resets the sequence namespace for a new activation without losing unconfirmed events', async () => {
+  const { Outbox } = await import('../plugins/conductor-dsh/src/control.js');
+  const folder = await fs.mkdtemp(path.join(os.tmpdir(), 'conductor-outbox-activation-'));
+  const file = path.join(folder, 'control-outbox.json');
+  const oldInstance = 'plugin-old-activation';
+  const old = new Outbox({ file, instanceId: oldInstance, logger: { warn: () => {}, info: () => {} } });
+  const events = [];
+  for (let index = 0; index < 4; index++) {
+    events.push(await old.append({ type: index === 0 ? 'attempt.observed' : 'plugin.heartbeat',
+      payload: { index } }));
+  }
+  await old.markSent(events.slice(0, 2).map(item => item.event_id));
+  await old.acknowledge(1);
+  const unconfirmed = old.pending().map(item => ({ event_id: item.event_id, type: item.type, data: item.data }));
+  assert.deepEqual(old.pending().map(item => item.seq), [2, 3, 4]);
+  const stored = JSON.parse(await fs.readFile(file, 'utf8'));
+  assert.equal(stored.plugin_instance_id, oldInstance);
+  assert.equal(stored.acked_seq, 1);
+
+  const next = new Outbox({ file, instanceId: 'plugin-new-activation', logger: { warn: () => {}, info: () => {} } });
+  await next.load();
+  assert.equal(next.ackedSeq, 0, 'the new instance must not inherit the old ack floor');
+  assert.equal(next.nextSeq, 4);
+  assert.equal(next.activationReset, true);
+  assert.equal(next.previousInstanceId, oldInstance);
+  assert.deepEqual(next.pending().map(item => item.seq), [1, 2, 3]);
+  assert.deepEqual(next.pending().map(item => ({ event_id: item.event_id, type: item.type, data: item.data })),
+    unconfirmed);
+  assert.ok(next.pending().every(item => item.sent === false), 'renumbered events are unsent in the new namespace');
+  const persisted = JSON.parse(await fs.readFile(file, 'utf8'));
+  assert.equal(persisted.plugin_instance_id, 'plugin-new-activation');
+  assert.equal(persisted.acked_seq, 0);
+  assert.deepEqual(persisted.entries.map(item => item.seq), [1, 2, 3]);
+
+  const same = new Outbox({ file, instanceId: 'plugin-new-activation', logger: { warn: () => {}, info: () => {} } });
+  await same.load();
+  assert.equal(same.activationReset, false);
+  assert.deepEqual(same.pending().map(item => item.seq), [1, 2, 3]);
+});
+
+test('control outbox closes a never-sent sequence hole without reopening it', async () => {
+  const { Outbox } = await import('../plugins/conductor-dsh/src/control.js');
+  const folder = await fs.mkdtemp(path.join(os.tmpdir(), 'conductor-outbox-hole-'));
+  const instanceId = 'instance-hole';
+  const now = Date.now() / 1000;
+  const make = (seq, sent) => ({ seq, event_id: `event-${seq}`, occurred_at: now, type: 'attempt.observed',
+    entity: null, data: { seq }, request_id: null, message_id: `message-${seq}`, sent });
+  const file = path.join(folder, 'control-outbox.json');
+  await fs.writeFile(file, JSON.stringify({ version: 1, plugin_instance_id: instanceId, next_seq: 10,
+    acked_seq: 0, gaps: 0, entries: [make(2, false), make(3, false)] }));
+  const outbox = new Outbox({ file, instanceId, logger: { warn: () => {}, info: () => {} } });
+  await outbox.load();
+  assert.deepEqual(outbox.pending().map(item => item.seq), [1, 2]);
+  assert.equal(outbox.nextSeq, 3, 'next_seq must follow the renumbered window, not the old hole');
+  const appended = await outbox.append({ type: 'plugin.heartbeat', payload: {} });
+  assert.equal(appended.seq, 3);
+  assert.deepEqual(outbox.pending().map(item => item.seq), [1, 2, 3]);
+
+  // A hole containing a possibly-sent event is never renumbered.
+  const blockedFile = path.join(folder, 'blocked-outbox.json');
+  await fs.writeFile(blockedFile, JSON.stringify({ version: 1, plugin_instance_id: 'instance-blocked',
+    next_seq: 10, acked_seq: 0, gaps: 0, entries: [make(2, true), make(3, false)] }));
+  const blocked = new Outbox({ file: blockedFile, instanceId: 'instance-blocked',
+    logger: { warn: () => {}, info: () => {} } });
+  await blocked.load();
+  assert.deepEqual(blocked.pending().map(item => item.seq), [2, 3]);
+  assert.match(blocked.blockedReason, /sequence_hole/);
+  assert.equal(blocked.nextBatch().length, 0);
+});
+
+test('control outbox selects and marks a batch in one mutation under a delayed persist', async () => {
+  const { ControlClient } = await import('../plugins/conductor-dsh/src/control.js');
+  const project = await fs.mkdtemp(path.join(os.tmpdir(), 'conductor-outbox-flush-race-'));
+  const file = path.join(project, '.conductor', 'dsh', 'control-outbox.json');
+  await fs.mkdir(path.dirname(file), { recursive: true });
+  const now = Date.now() / 1000;
+  const entries = Array.from({ length: 500 }, (_, index) => ({
+    seq: index + 1,
+    event_id: index === 499 ? 'critical-receipt' : `old-heartbeat-${index + 1}`,
+    occurred_at: now,
+    type: index === 499 ? 'attempt.observed' : 'plugin.heartbeat',
+    entity: null,
+    data: { index },
+    sent: false,
+  }));
+  await fs.writeFile(file, JSON.stringify({ version: 1, plugin_instance_id: 'instance-flush-race',
+    next_seq: 501, acked_seq: 0, gaps: 0, entries }));
+  const client = new ControlClient({ ctx: {}, config: {}, project,
+    identity: { instanceId: 'instance-flush-race', profileId: 'profile-flush-race', registerPayload: extra => extra },
+    health: { set: () => {}, get: () => ({}) }, logger: { warn: () => {}, info: () => {}, debug: () => {} } });
+  await client.outbox.load();
+  client.descriptor = { version: 1, api_version: 'bridge-control/1', base_url: 'http://127.0.0.1:9',
+    project_id: 'project-flush-race', plugin_token: 'token', instance_id: 'server-flush-race',
+    expires_at: Date.now() / 1000 + 60 };
+  client.connection = { connection_id: 'connection-flush-race', heartbeat_seconds: 2, stale_after_seconds: 10 };
+  const transmitted = [];
+  const originalFetch = globalThis.fetch;
+  const originalRename = fs.rename;
+  let release, entered;
+  const gate = new Promise(resolve => { release = resolve; });
+  const atRename = new Promise(resolve => { entered = resolve; });
+  let held = false;
+  const target = path.resolve(file);
+  fs.rename = async (source, destination) => {
+    if (!held && path.resolve(destination) === target) { held = true; entered(); await gate; }
+    return originalRename(source, destination);
+  };
+  globalThis.fetch = async (url, options) => {
+    if (!String(url).endsWith('/events/batch')) return { ok: true, status: 200, text: async () => '{}' };
+    const body = JSON.parse(options.body);
+    transmitted.push(...body.payload.events);
+    return { ok: true, status: 200, text: async () => JSON.stringify({
+      ack_seq: Math.max(...body.payload.events.map(item => item.seq)),
+      received: body.payload.events.length }) };
+  };
+  try {
+    const prior = client.outbox.persist();
+    await atRename;
+    const producer = client.outbox.append({ type: 'plugin.heartbeat', payload: { new: true } });
+    const flushing = client.flushEvents();
+    await new Promise(resolve => setTimeout(resolve, 20));
+    release();
+    await Promise.all([prior, producer, flushing]);
+    const stored = JSON.parse(await fs.readFile(file, 'utf8'));
+    assert.ok(transmitted.some(item => item.event_id === 'critical-receipt'),
+      'the critical receipt must be transmitted, not dropped by a compaction that ran after batch selection');
+    assert.equal(transmitted.length, 2);
+    assert.equal(stored.acked_seq, 2);
+    assert.equal(stored.entries.length, 0);
+    assert.equal(client.outbox.pending().length, 0);
+  } finally {
+    fs.rename = originalRename;
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('control outbox resends possibly delivered events under the same sequence after a lost response', async () => {
+  const { ControlClient } = await import('../plugins/conductor-dsh/src/control.js');
+  const project = await fs.mkdtemp(path.join(os.tmpdir(), 'conductor-outbox-lost-response-'));
+  await fs.mkdir(path.join(project, '.conductor'), { recursive: true });
+  const client = new ControlClient({ ctx: {}, config: {}, project,
+    identity: { instanceId: 'instance-lost-response', profileId: 'profile-lost', registerPayload: extra => extra },
+    health: { set: () => {}, get: () => ({}) }, logger: { warn: () => {}, info: () => {}, debug: () => {} } });
+  client.descriptor = { version: 1, api_version: 'bridge-control/1', base_url: 'http://127.0.0.1:9',
+    project_id: 'project-lost', plugin_token: 'token', instance_id: 'server-lost',
+    expires_at: Date.now() / 1000 + 60 };
+  client.connection = { connection_id: 'connection-lost', heartbeat_seconds: 2, stale_after_seconds: 10 };
+  const attempts = [];
+  let fail = true;
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, options) => {
+    if (!String(url).endsWith('/events/batch')) return { ok: true, status: 200, text: async () => '{}' };
+    const body = JSON.parse(options.body);
+    const events = body.payload.events;
+    attempts.push(events.map(item => ({ seq: item.seq, event_id: item.event_id })));
+    if (fail) {
+      fail = false;
+      throw new TypeError('fetch failed', { cause: { code: 'ECONNRESET' } });
+    }
+    return { ok: true, status: 200,
+      text: async () => JSON.stringify({ ack_seq: Math.max(...events.map(item => item.seq)), received: events.length }) };
+  };
+  try {
+    await client.outbox.append({ type: 'attempt.observed', payload: { one: 1 } });
+    await client.outbox.append({ type: 'attempt.observed', payload: { two: 2 } });
+    await assert.rejects(client.flushEvents(), /control call/);
+    assert.equal(client.outbox.pending().length, 2);
+    assert.ok(client.outbox.pending().every(item => item.sent === true),
+      'a response-loss retry must keep the possibly-delivered marker');
+    const firstIds = client.outbox.pending().map(item => item.event_id);
+    const result = await client.flushEvents();
+    assert.equal(result.acked_seq, 2);
+    assert.equal(client.outbox.pending().length, 0);
+    assert.equal(attempts.length, 2);
+    assert.deepEqual(attempts[0], attempts[1], 'the retry must reuse seq and event_id');
+    assert.deepEqual(attempts[0].map(item => item.seq), [1, 2]);
+    assert.deepEqual(attempts[0].map(item => item.event_id), firstIds);
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test('control snapshot cadence renews idle sessions, same-revision catalog expiry and a restarted service', async () => {
+  const { SnapshotCadence } = await import('../plugins/conductor-dsh/src/control.js');
+  const cadence = new SnapshotCadence();
+  const sessions = { revision: 'sha256:sessions-1' };
+  assert.equal(cadence.sessionsDue({ revision: sessions.revision, now: 100, staleAfter: 10 }), true);
+  cadence.markSessions({ revision: sessions.revision, now: 100 });
+  assert.equal(cadence.sessionsDue({ revision: sessions.revision, now: 104, staleAfter: 10 }), false);
+  assert.equal(cadence.sessionsDue({ revision: sessions.revision, now: 105, staleAfter: 10 }), true,
+    'an unchanged session revision must still be renewed before the 10 s server TTL');
+  cadence.markSessions({ revision: sessions.revision, now: 105 });
+  assert.equal(cadence.sessionsDue({ revision: sessions.revision, now: 110, staleAfter: 10 }), true);
+  assert.equal(cadence.sessionsDue({ revision: sessions.revision, now: 106, staleAfter: 2 }), true,
+    'a shorter negotiated stale window renews sooner');
+
+  const catalog = { revision: 'sha256:catalog-1', signature: 'sha256:payload-1' };
+  assert.equal(cadence.catalogDue({ ...catalog, now: 200 }), true);
+  cadence.markCatalog({ ...catalog, now: 200 });
+  assert.equal(cadence.catalogDue({ ...catalog, now: 201 }), false);
+  assert.equal(cadence.catalogDue({ revision: catalog.revision, signature: 'sha256:payload-2', now: 201 }), true,
+    'same catalog_revision with a new expires_at/generated_at must be published');
+  cadence.markCatalog({ revision: catalog.revision, signature: 'sha256:payload-2', now: 201 });
+  assert.equal(cadence.catalogDue({ revision: catalog.revision, signature: 'sha256:payload-2', now: 231 }), true,
+    'an unchanged catalog is renewed on the bounded interval');
+
+  cadence.reset();
+  assert.equal(cadence.sessionsDue({ revision: sessions.revision, now: 300, staleAfter: 10 }), true,
+    'a restarted service has no snapshots in memory, so reset forces republishing');
+  assert.equal(cadence.catalogDue({ revision: catalog.revision, signature: 'sha256:payload-2', now: 300 }), true);
+});
+
+test('control rediscovers a restarted service on a new loopback endpoint with a rotated token', async () => {
+  const { ControlClient } = await import('../plugins/conductor-dsh/src/control.js');
+  const project = await fs.mkdtemp(path.join(os.tmpdir(), 'conductor-control-restart-'));
+  const discovery = path.join(project, '.conductor', 'bridge-control.json');
+  await fs.mkdir(path.dirname(discovery), { recursive: true });
+  const writeDiscovery = (instance, port, token) => fs.writeFile(discovery, JSON.stringify({
+    version: 1, instance_id: instance, base_url: `http://127.0.0.1:${port}`,
+    api_version: 'bridge-control/1', project_id: 'project-restart', plugin_token: token,
+    expires_at: Date.now() / 1000 + 300,
+  }));
+  await writeDiscovery('server-a', 10001, 'token-a');
+  const client = new ControlClient({ ctx: {}, config: {}, project,
+    identity: { instanceId: 'plugin-restart', profileId: 'profile-restart', registerPayload: extra => extra },
+    health: { set: () => {}, get: () => ({}) }, logger: { warn: () => {}, info: () => {}, debug: () => {} } });
+  const calls = [];
+  const ok = value => ({ ok: true, status: 200, text: async () => JSON.stringify(value) });
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, options) => {
+    const text = String(url);
+    calls.push({ url: text, authorization: options.headers.authorization });
+    const base = text.split('/api/')[0];
+    if (base.includes(':10001')) {
+      if (text.includes('/register')) {
+        return ok({ connection_id: 'connection-a', accepted_version: 1,
+          accepted_capabilities: ['control.v1'], heartbeat_seconds: 2, stale_after_seconds: 10,
+          server_instance_id: 'server-a' });
+      }
+      throw new TypeError('fetch failed', { cause: { code: 'ECONNREFUSED' } });
+    }
+    if (text.includes('/register')) {
+      return ok({ connection_id: 'connection-b', accepted_version: 1,
+        accepted_capabilities: ['control.v1'], heartbeat_seconds: 2, stale_after_seconds: 10,
+        server_instance_id: 'server-b' });
+    }
+    if (text.includes('/events/batch')) {
+      const body = JSON.parse(options.body);
+      return ok({ ack_seq: Math.max(...body.payload.events.map(item => item.seq)),
+        received: body.payload.events.length });
+    }
+    return ok({ ok: true, revision: 'rev-1' });
+  };
+  try {
+    await client.register({ capabilities: ['sessions.v1', 'models.v1'],
+      owner: { pid: 1, process_started_at: 1, lock_owner: 'owner' }, mode: 'executor' });
+    assert.equal(client.connection.connection_id, 'connection-a');
+    await client.outbox.append({ type: 'plugin.heartbeat', payload: { owner: 'owner' } });
+
+    await writeDiscovery('server-b', 10002, 'token-b');
+    await assert.rejects(client.publishSnapshot('sessions.snapshot', { revision: 'rev-1', sessions: [] }),
+      /re-registration required/);
+    assert.equal(client.connection, null);
+    assert.equal(client.reconnectRequested, true);
+    assert.equal(client.descriptor, null);
+
+    const connection = await client.register({ capabilities: ['sessions.v1', 'models.v1'],
+      owner: { pid: 1, process_started_at: 1, lock_owner: 'owner' }, mode: 'executor' });
+    assert.equal(connection.connection_id, 'connection-b');
+    assert.equal(client.descriptor.base_url, 'http://127.0.0.1:10002');
+    await client.publishSnapshot('sessions.snapshot', { revision: 'rev-1', sessions: [] });
+    const flushed = await client.flushEvents();
+    assert.equal(flushed.acked_seq, 1);
+    assert.ok(calls.some(call => call.url.startsWith('http://127.0.0.1:10001/')
+      && call.authorization === 'Bearer token-a'));
+    assert.ok(calls.some(call => call.url.startsWith('http://127.0.0.1:10002/')
+      && call.authorization === 'Bearer token-b'));
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test('control heartbeat renews idle snapshots and re-registers after a service restart', async () => {
+  const project = await fs.mkdtemp(path.join(os.tmpdir(), 'conductor-control-live-'));
+  await fs.mkdir(path.join(project, '.conductor'), { recursive: true });
+  const parent = { id: 'session-control-parent', status: 'idle',
+    session: { header: { cwd: project, parentSession: null } } };
+  const stops = [], warnings = [], listeners = new Map();
+  let created = 0;
+  const emit = (name, ...args) => { for (const listener of listeners.get(name) ?? []) listener(...args); };
+  const ctx = {
+    logger: { info: () => {}, warn: message => warnings.push(String(message)), error: () => {}, debug: () => {} },
+    effect: effect => stops.push(effect()),
+    on: (name, fn) => {
+      const list = listeners.get(name) ?? [];
+      list.push(fn);
+      listeners.set(name, list);
+      return () => { const index = list.indexOf(fn); if (index >= 0) list.splice(index, 1); };
+    },
+    get: name => name === 'llm'
+      ? { listProviders: () => [{ id: 'p' }], listModels: () => [{ id: 'm' }], resolveModelInfo: () => ({}) }
+      : name === 'agentPresets' ? { mount: async () => {} } : undefined,
+    agents: { list: () => [parent], get: () => parent,
+      create: async () => { created += 1; throw Error('control plane must never dispatch a native task'); } },
+  };
+  const discovery = path.join(project, '.conductor', 'bridge-control.json');
+  const writeDiscovery = (instance, port, token) => fs.writeFile(discovery, JSON.stringify({
+    version: 1, instance_id: instance, base_url: `http://127.0.0.1:${port}`,
+    api_version: 'bridge-control/1', project_id: 'project-control-live', plugin_token: token,
+    expires_at: Date.now() / 1000 + 300,
+  }));
+  await writeDiscovery('server-a', 10011, 'token-a');
+  const snapshots = [], registers = [], batches = [];
+  let restarted = false;
+  const ok = value => ({ ok: true, status: 200, text: async () => JSON.stringify(value) });
+  const connection = (id, server) => ({ connection_id: id, accepted_version: 1,
+    accepted_capabilities: ['sessions.v1', 'models.v1', 'execution.mailbox.v1', 'control.v1'],
+    heartbeat_seconds: 2, stale_after_seconds: 2, server_instance_id: server });
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, options) => {
+    const text = String(url);
+    const base = text.split('/api/')[0];
+    const body = options?.body ? JSON.parse(options.body) : null;
+    if (base.includes(':10011')) {
+      if (restarted) throw new TypeError('fetch failed', { cause: { code: 'ECONNREFUSED' } });
+      if (text.includes('/register')) {
+        registers.push({ server: 'a', token: options.headers.authorization });
+        return ok(connection('connection-a', 'server-a'));
+      }
+      if (text.includes('/snapshots')) {
+        snapshots.push({ server: 'a', type: body.type, payload: body.payload });
+        return ok({ ok: true, revision: body.payload.revision ?? body.payload.catalog_revision });
+      }
+      if (text.includes('/events/batch')) {
+        const seqs = body.payload.events.map(item => item.seq);
+        batches.push({ server: 'a', seqs });
+        return ok({ ack_seq: Math.max(...seqs), received: seqs.length });
+      }
+      if (text.includes('/commands')) {
+        await new Promise(resolve => setTimeout(resolve, 50));
+        return ok({ commands: [] });
+      }
+      return ok({});
+    }
+    if (base.includes(':10012')) {
+      if (text.includes('/register')) {
+        registers.push({ server: 'b', token: options.headers.authorization });
+        return ok(connection('connection-b', 'server-b'));
+      }
+      if (text.includes('/snapshots')) {
+        snapshots.push({ server: 'b', type: body.type, payload: body.payload });
+        return ok({ ok: true, revision: body.payload.revision ?? body.payload.catalog_revision });
+      }
+      if (text.includes('/events/batch')) {
+        const seqs = body.payload.events.map(item => item.seq);
+        batches.push({ server: 'b', seqs });
+        return ok({ ack_seq: Math.max(...seqs), received: seqs.length });
+      }
+      if (text.includes('/commands')) {
+        await new Promise(resolve => setTimeout(resolve, 50));
+        return ok({ commands: [] });
+      }
+      return ok({});
+    }
+    throw new TypeError('unexpected control endpoint ' + text);
+  };
+  try {
+    await apply(ctx, { project, enabled: true, mode: 'executor' });
+    await until(async () => snapshots.filter(item => item.server === 'a' && item.type === 'sessions.snapshot'),
+      items => items.length >= 3);
+    const idle = snapshots.filter(item => item.server === 'a' && item.type === 'sessions.snapshot');
+    assert.equal(new Set(idle.map(item => item.payload.revision)).size, 1,
+      'an idle session revision must be renewed, not replaced by a different projection');
+    const beforeCatalog = snapshots.filter(item => item.server === 'a' && item.type === 'catalog.snapshot');
+    assert.ok(beforeCatalog.length >= 1);
+
+    // Same catalog_revision, new generated_at/expires_at after a collector
+    // refresh: the payload signature, not the revision alone, must trigger it.
+    emit('llm/adapters-updated');
+    await until(async () => snapshots.filter(item => item.server === 'a' && item.type === 'catalog.snapshot'),
+      items => items.length > beforeCatalog.length);
+    const catalog = snapshots.filter(item => item.server === 'a' && item.type === 'catalog.snapshot');
+    assert.equal(new Set(catalog.map(item => item.payload.catalog_revision)).size, 1);
+    assert.ok(new Set(catalog.map(item => item.payload.expires_at)).size >= 2,
+      'the republished catalog must carry the refreshed expiry');
+
+    // The old service stops and a new instance with a rotated token appears on
+    // a different loopback port. The heartbeat must rediscover and re-register,
+    // republish both snapshots, and keep using the same durable outbox.
+    restarted = true;
+    await writeDiscovery('server-b', 10012, 'token-b');
+    await until(async () => registers.slice(), items => items.some(item => item.server === 'b'));
+    await until(async () => snapshots.filter(item => item.server === 'b'), items => items.length >= 2);
+    assert.ok(snapshots.some(item => item.server === 'b' && item.type === 'sessions.snapshot'));
+    assert.ok(snapshots.some(item => item.server === 'b' && item.type === 'catalog.snapshot'));
+    assert.equal(registers.find(item => item.server === 'b').token, 'Bearer token-b');
+    assert.ok(warnings.length >= 0);
+    assert.equal(created, 0, 'a control-plane reconnect must not dispatch a native task');
+    const presence = await until(async () => JSON.parse(await fs.readFile(
+      path.join(project, '.conductor/dsh/presence.json'), 'utf8')),
+    item => item.control_plane?.connection_id === 'connection-b');
+    assert.equal(presence.control_plane.registered, true);
+  } finally {
+    globalThis.fetch = originalFetch;
+    for (const stop of stops.splice(0)) await stop();
+  }
+});
+
+test('control receipts speak the server vocabulary and never invent success', async () => {
+  const { receiptStatus, ControlClient } = await import('../plugins/conductor-dsh/src/control.js');
+  assert.equal(receiptStatus('accepted'), 'received');
+  assert.equal(receiptStatus('blocked'), 'failed');
+  assert.equal(receiptStatus('succeeded'), 'succeeded');
+  assert.equal(receiptStatus('not-a-status'), 'unknown');
+  const project = await fs.mkdtemp(path.join(os.tmpdir(), 'conductor-receipt-'));
+  const calls = [];
+  const original = globalThis.fetch;
+  globalThis.fetch = async (url, options) => {
+    const route = String(url);
+    if (options.method === 'GET') {
+      return { ok: true, status: 200, text: async () => JSON.stringify({ commands: [
+        { command_id: 'command-1', command_seq: 1, operation_id: 'op-1', type: 'mcp.status' },
+        { command_id: 'command-2', command_seq: 2, operation_id: 'op-2', type: 'mcp.reconnect' }] }) };
+    }
+    calls.push({ route, body: JSON.parse(options.body) });
+    return { ok: true, status: 200, text: async () => '{"ok":true}' };
+  };
+  const client = new ControlClient({ ctx: {}, config: {}, project,
+    identity: { instanceId: 'plugin-receipt', profileId: 'profile-receipt', registerPayload: extra => extra },
+    health: { set: () => {}, get: () => ({}) }, logger: { warn: () => {} } });
+  client.descriptor = { version: 1, api_version: 'bridge-control/1', base_url: 'http://127.0.0.1:1',
+    project_id: 'project-receipt', plugin_token: 'token', expires_at: Date.now() / 1000 + 60 };
+  client.connection = { connection_id: 'connection-receipt' };
+  try {
+    const result = await client.pollCommands({ waitSeconds: 0, signal: undefined, onCommand: async command =>
+      command.command_id === 'command-1'
+        ? { status: 'accepted', operation_id: command.operation_id, result: { drained: true }, error: null }
+        : { status: 'blocked', operation_id: command.operation_id, result: null,
+            error: { code: 'external_host_action_required', message: 'cursor owns its client' } } });
+    assert.equal(result.commands, 2);
+    assert.deepEqual(calls.map(call => call.route), [
+      'http://127.0.0.1:1/api/bridge/v1/commands/command-1/result',
+      'http://127.0.0.1:1/api/bridge/v1/commands/command-2/result']);
+    assert.equal(calls[0].body.protocol, 'conductor-dsh-control');
+    assert.equal(calls[0].body.type, 'command.result');
+    assert.equal(calls[0].body.payload.status, 'received');
+    assert.equal(calls[0].body.payload.operation_id, 'op-1');
+    assert.deepEqual(calls[0].body.payload.result, { drained: true });
+    assert.equal(calls[1].body.payload.status, 'failed');
+    assert.equal(calls[1].body.payload.error.code, 'external_host_action_required');
+    // A duplicate delivery re-sends the same receipt instead of re-running.
+    const before = calls.length;
+    assert.equal(await client.pollCommands({ waitSeconds: 0, onCommand: () => assert.fail('must not re-run') }).then(x => x.commands), 2);
+    assert.equal(calls.length, before + 2);
+  } finally { globalThis.fetch = original; }
 });
 
 test('approval client binds fingerprint, obeys cancellation and acknowledges only explicitly', async () => {

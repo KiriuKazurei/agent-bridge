@@ -44,7 +44,7 @@ def prepare_evidence(evidence, *, decision: str) -> list:
         return []
     checked = validate_evidence(evidence)
     if decision == "accept" and not evidence_is_verifiable(checked):
-        raise ConductorError("evidence_required", "accept 至少需要一条可核验证据：exit_code 为 0 的命令、日志路径或 diff 路径")
+        raise ConductorError("evidence_required", "accept 至少需要一条可核验证据：exit_code 为 0 的命令、日志路径、diff 路径或产物路径")
     return checked
 
 
@@ -55,6 +55,7 @@ def build_review_brief(*, task: dict, attempt: dict, delivery: dict | None, crit
         f"task_id: {task['task_id']}",
         f"attempt_id: {attempt['attempt_id']}",
         f"executor: {attempt['executor_ref']}",
+        f"task_type: {task.get('task_type', 'code')}",
         "",
         "## goal",
         task["description"],
@@ -69,10 +70,20 @@ def build_review_brief(*, task: dict, attempt: dict, delivery: dict | None, crit
     if delivery:
         lines.append("files: " + ", ".join(delivery["files"]))
         lines.append("diff_stat: " + delivery["diff_stat"])
+        artifacts = delivery.get("artifacts") or []
+        if artifacts:
+            lines.extend(["", "## artifacts"])
+            for art in artifacts:
+                meta = [art.get("kind", "file"), art.get("mime_type", ""), f"{art.get('size_bytes', 0)} bytes"]
+                if art.get("width") and art.get("height"):
+                    meta.append(f"{art['width']}x{art['height']}")
+                if art.get("duration_seconds") is not None:
+                    meta.append(f"{art['duration_seconds']}s")
+                lines.append(f"- [{art.get('artifact_id')}] ({', '.join(m for m in meta if m)}) path={art.get('path')} sha256={art.get('sha256')}")
     lines.extend(
         [
             "",
-            "请列出缺陷。若通过，给出可复核的命令、日志或 diff 证据，由主控调用 conductor_review_submit。",
+            "请列出缺陷。若通过，给出可复核的命令、日志、diff 或 artifact 证据，由主控调用 conductor_review_submit。",
         ]
     )
     return "\n".join(lines)

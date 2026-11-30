@@ -1,5 +1,281 @@
 # 测试与验收
 
+## 2026-11-30 Codex 派发到真实 Cursor CLI
+
+- 在 `.run-data/live/cursor-transcript-20261130/project` 的隔离账本，当前真实 Codex 聊天通过 Conductor MCP 把同一任务的两个尝试派发至已登录的 Windows Cursor CLI。主控核对首轮的 `PREVIEW 21` 并退回整改，第二轮独立复验 `RESULT 21` 后验收。
+- `observations.jsonl` 记录首轮运行中的派发与回复。`native-a2/` 记录真实桌面收到第二轮派发、运行中回复与最终回报的各阶段。通过 `CONDUCTOR_SMOKE_TRANSCRIPT=task_id/attempt_id` 配合原有 `--smoke-output` 单独回开两个尝试，核对各自中间回复、最终回复和交付。
+- `test_panel.py`、`test_antigravity_cursor_bridge.py` 和 `test_codex_executor_and_models.py` 共 **47 passed**，含 Cursor 文本分片与完整回复去重。
+
+## 2026-11-30 MCP 注册入口合并
+
+- 「Agent 接入」根据 MCP 注册目录展示全部可管理宿主。沿用 `--smoke-output`，原生 Release 构建成功，1500×940 和 960×760 各通过 33 项检查。新增断言覆盖独立入口合并、无会话证据宿主的开关，以及行内详情更新注册后保留回执。窗口使用隔离配置，烟测写入口使用模拟回执。截图位于 `.run-data/ui/0.2.1/agent-access-routing/mcp-consolidation-*`，`connections.png` 为接入页，`mcp.png` 为行内详情。
+- 复用 `test_panel.py` 和 `test_antigravity_cursor_bridge.py` 的 MCP 与插件管理检查，定向运行 **5 passed**。确认注册目录与支持的宿主集合一致，三种宿主均可注册、移除并保留原配置备份，另覆盖本地握手与 DSH Profile 插件管理。
+
+## 2026-11-30 Agent 接入滑块
+
+- 沿用 Qt `--smoke-output` 与连接页检查。Release 构建通过，隔离配置下的 1500×940、960×760 窗口各通过 30 项检查。新增断言覆盖四个滑块、MCP 开关、所选 DSH Profile 开关及写入失败后的状态回读。Qt 烟测在模拟写接口中切换，宽窄窗截图位于 `.run-data/ui/0.2.1/agent-access-routing/switch-*`。
+- 复用 `test_panel.py` 的插件管理检查和 `test_antigravity_cursor_bridge.py` 的 MCP 管理检查，定向运行 **5 passed**，覆盖隔离配置的写入、移除、恢复和活动任务检查。
+
+## 2026-11-29 Agent 接入与转发路由
+
+- 复用 `test_panel`、`test_state_hub_and_diagnostics`、`test_codex_executor_and_models` 和 `test_fsm_integration_mock`。覆盖来自实际派发尝试的来源、执行器、历史父会话、Codex 模型选项与送达状态，以及项目版本不变时连接快照仍随响应返回。外部执行器使用测试夹具。
+- 原生入口沿用 `scripts/build-desktop.ps1` 和 `--smoke-output`。对隔离项目检查 `connections.json`、`connections.png` 和 `routing.png`；Agent 接入操作复用模型配置、会话绑定及 MCP 管理。路由页随项目状态每约 1.8 秒读取，整页可见时任务详情另外每 3 秒读取，已打开的会话详情随连接快照更新。
+- 验证工作区为 `E:/AI/agent bridge`，HEAD `8f084fc` 加工作区未提交改动。上述四套件定向运行 **95 passed**，补充的路由回执与历史绑定断言已分别复跑通过。Release 构建成功。隔离项目的 1500×940 和 960×760 窗口各通过 25 项连接检查，包含弹出的会话详情更新。截图与检查输出位于 `.run-data/ui/0.2.1/agent-access-routing/`。真实 Harness 转发及模型用量未做实机验证。
+
+## 2026-11-07 conductor-dsh 控制面全链路互通
+
+- 工作区 `E:/AI/agent bridge`，HEAD `8f084fc` 加本会话开始前的未提交改动。只维护控制面两端
+  （`conductor/bridge_control.py`、`plugins/conductor-dsh/src/control.js`、`index.js`、`tools.js`、
+  `operations.js`、`executor.js`）及既有套件，无新 runner、依赖或真实 profile 操作。
+- 根因不是单点：旧插件的 outbox 没有激活命名空间、没有 sent/缺口语义，快照只在 revision 变化时
+  发布，服务换端口/令牌后不会重新注册；回执把操作账本词（`accepted`/`blocked`）直接发给只接受
+  `received/running/succeeded/failed/unknown` 的服务端，真实命令因此停在 `accepted`。同时工具参数
+  仍是作者简写而非 Host 校验的原始 JSON schema，`expected_revision: null` 被当成非法字符串。
+- 插件端整改：
+  1. `Outbox` 所有公开变更串行化并在写盘失败时回滚；同激活持久化 `plugin_instance_id`，新激活
+     保留未确认事件并从 1 重新编号；仅合并 heartbeat/catalog.changed/sessions.changed，receipt
+     类事件永不合并；只在没有可能已投递的事件时压缩/重编号；`takeBatch` 在同一变更里选中并标记
+     `sent`，响应丢失后用同 seq/event_id 重试；`noteGap` 只丢弃服务端已确认的前缀。
+  2. 新增 `SnapshotCadence`：会话 revision 未变也在协商 stale 窗口前续发；目录按 payload 签名
+     （含 `generated_at/expires_at`）发布并在 30 秒内有界续发；服务重启后 `reset()` 强制重发。
+  3. `ControlClient` 在发现文件出现不同 instance/base_url/token 或旧端点失败时清空连接、标记
+     `reconnectRequested`，以 `control_unavailable` 且 `details.rediscovery=true` 要求重新注册；
+     注册成功后从 1 续发同一 outbox，不重派任何原生任务。
+  4. `receiptStatus` 在发送前把操作账本词映射为服务端词表；`tools.js` 生成标准对象 schema；
+     `validateOperation` 把省略与 `null` 归一为同一无 CAS 请求；`Executor.sessionsSnapshot`
+     只收本项目与自有 worktree 的会话，活动 attempt 归属到实际持有它的会话。
+- Conductor 端整改：`bridge_control.py` 在接受回执时识别旧插件词表
+  （`accepted→received`、`completed→succeeded`、`blocked/cancelled→failed`），在计算幂等摘要前
+  归一，响应与持久化只写规范词；未知状态仍 400。这样旧安装无需先升级也不会卡在回执词表。
+  新增 `test_legacy_plugin_receipt_vocabulary_is_normalized_at_the_boundary` 覆盖旧词、规范词重放、
+  阻塞结果落库与未知词拒绝。
+- 验证（全部为本地实际执行；未调用模型）：
+  1. `node --test tests/desktop-plugin.test.mjs` →
+     **24 passed、0 failed、1 skipped**。该入口需要允许 Node 测试 runner 与离线安装夹具创建
+     管道子进程；受限文件沙箱会以 `spawn EPERM` 拒绝，不能把沙箱拒绝记作产品失败。
+  2. `.venv/Scripts/python.exe -m pytest tests/test_bridge_control.py -q -p no:cacheprovider`
+     → **29 passed**，含两个真实 Python 服务端 + 真实 `src/control.js` 子进程用例
+     （控制面换端口/令牌后重发现注册、`accepted` 回执落库）。
+  3. 统一门禁 `.venv/Scripts/python.exe -m pytest -q -p no:cacheprovider` →
+     **254 passed、2 skipped**（171.09 秒）。该入口包含既有 kill/ACL 用例，本次以允许
+     进程信号与 Windows ACL 的执行环境运行；结果不是模型执行或真实 DSH 验收。
+     本机 Python 3.14 会把 `mode=0o700` 目录创建成连创建者都无法扫描的 ACL，跑门禁时沿用
+     非产品 `sitecustomize.py` 仅把该模式换成 Windows 默认；不改产品代码、不改断言，临时
+     目录已在验证后删除。
+- 未执行：当前 DSH profile 未安装/启用 `conductor-dsh`（启用的是 `session-browser`），未重载
+  运行插件、未做真实 DSH Host 上的命令回执或任务派发/审批；Node 生命周期仍是 mock Host。
+  不能据本轮声明“已安装插件全链路实机通过”。
+
+## 2026-11-06 连接页与会话桥接 UI/UX
+
+- 继续在 HEAD `8f084fc` 加原有未提交改动的工作区维护。沿用原生 Qt、既有 `ConnectionView::runSmoke`
+  和 `tests/conftest.py` 的工作台/原生会话共享夹具，无新套件、runner、依赖或真实聊天样本。
+- 连接页增加可见状态、会话搜索及空状态，自动更新保留滚动位置；桥接表单明确两端角色，提供标题/ID 搜索、
+  完整 ID 预览、显式选择、字段完整性校验、键盘顺序与分阶段反馈。未知结果只查询原操作，不重复提交。
+- 新增表单检查先在旧实现构建运行，5 项预期失败；新实现的原生 Windows GUI smoke 为 **24 项布尔检查通过**，
+  包括键盘顺序、错误恢复、未知结果锁定、同一操作查询和成功回执反馈。表单异步反馈使用边界夹具回执，
+  会话发现及连接观察走真实 Python/HTTP；没有向真实后端提交桥接、调用模型、重载 DSH 或处理真实审批。
+- 构建部署入口为 `scripts/build-desktop.ps1 -Deploy`，Release 成功。首次截图误选部署包未包含的 offscreen 插件，
+  曾弹出 Qt 平台插件错误；SDK 的离屏插件虽可启动但字体渲染不适用。最终改用部署包的 `windows` 平台插件，
+  无需额外插件路径即可启动。未改用户全局环境或安装依赖。
+- 截图、JSON 与构建日志统一位于 `.run-data/ui/0.2.1/connection-ux/`：`before-native/` 为旧版，
+  `after/` 为宽窗，`final/` 为部署版 1024×760 逻辑窗口、DPR 1.5；已目视检查连接页、桥接表单、未知反馈。
+  `bridge-saved.png` 是夹具回执的界面反馈，不是真实 DSH 桥接成功证据。
+- 统一项目门禁：`.venv/Scripts/python.exe -m pytest -q -p no:cacheprovider --tb=short --basetemp .run-data/tests/0.2.1/connection-ux-full`
+  → **250 passed、2 skipped、3 failed**（153.10 秒）。仍为下节记录的插件生命周期、服务重新发现与回执互通三个入口，
+  详细日志 `.run-data/tests/0.2.1/connection-ux-full.log`；不能据 UI smoke 通过宣布插件全链路已验收。
+
+## 2026-11-06 Conductor 控制面内部优化
+
+- 工作区 `E:/AI/agent bridge`，HEAD `8f084fc` 加原有未提交改动及本轮修改。
+  本轮维护 `tests/test_bridge_control.py`，无新增套件、runner、依赖或真实 profile 操作。
+- 覆盖入口：真实环回 HTTP → 面板控制面 → 同项目持久化状态 → 查询/命令队列。
+  新增覆盖同实例能力刷新及游标保留、禁止更换 profile、坏事件批次不泄漏部分观察、
+  排除过期实例但拒绝多个在线候选、显式连接/profile 一致性、能力缺失拒绝管理命令及重新协商后放行。
+- RED：现有沙箱首先以 WinError 10013 阻止 HTTP；允许环回后两组新增用例分别 **5 failed**，
+  均复现预期产品边界问题。修复后服务端最终入口：
+  `.venv/Scripts/python.exe -m pytest tests/test_bridge_control.py -k 'not real_node_client' -q -p no:cacheprovider --tb=short --basetemp .run-data/tests/0.2.1/control-optimization-core-final`
+  → **26 passed、2 deselected**（17.91 秒）。两项跨语言客户端测试仍在完整门禁执行，未删除或放宽。
+- 中间版本完整门禁 `control-optimization-full`：**245 passed、2 skipped、3 failed**（153.46 秒）。
+  失败为 `test_desktop_plugin_lifecycle_in_mock_native_host`（内部 Node 为 11 passed、1 skipped、13 failed）、
+  `test_real_node_client_recovers_a_restarted_control_plane_on_a_new_port` 和
+  `test_real_node_client_completes_the_control_round_trip`。当前插件源码缺少既有测试要求的
+  `SnapshotCadence`、`receiptStatus`、部分 Outbox API、会话关联及标准对象 schema；
+  还存在重新发现和回执词汇互通缺口。本轮未修改这些插件运行源码，不能声明插件已完成全链路互通。
+  完整失败详情保留在 `.run-data/tests/0.2.1/control-optimization-full.log`。
+- 最终完整门禁使用相同 pytest 入口，basetemp 为
+  `.run-data/tests/0.2.1/control-optimization-verified`，日志为相邻 `control-optimization-verified.log`；
+  **250 passed、2 skipped、3 failed**（154.79 秒），仍为上述三个入口；没有新增失败入口。
+- 未执行真实 DSH 重载、模型调用、人工审批、GUI 构建或真实会话迁移；未据历史通过记录宣布当前源码通过。
+
+## 2026-11-01 插件管理与会话来源
+
+- 沿用 `tests/test_panel.py`、`tests/test_adapters.py` 和 `tests/desktop-plugin.test.mjs`，无新套件。
+  覆盖离线完整安装/更新、保留配置、移除异常恢复、进程中断后配置损坏恢复、未排空任务拒绝、
+  human-only HTTP 管理，以及 session 与具体 attempt/Codex 派发来源关联。Node 同时验证注册工具使用标准对象 schema。
+- 统一入口：`.venv/Scripts/python.exe -m pytest -q -p no:cacheprovider --tb=short --basetemp .run-data/tests/0.2.1/plugin-management-full`。
+  环回 HTTP 需要允许本机网络的运行环境；不需要模型调用。Node 生命周期现有包装超时由 20 秒调整为 60 秒，实测约 23 秒。
+- 初次受影响回归在沙箱中为 56 passed、1 skipped、7 failed：6 项 HTTP 被 WinError 10013 拦截，1 项 Node 包装超过原 20 秒限制。
+  之后允许环回的独立 Node 回归为 23 passed、1 skipped；新增 schema 用例另行通过，五个工具经本地 DSH `assertSupportedJsonSchema` 校验通过。
+- 产物均保留在现有 `.run-data/tests/0.2.1/` 与 `.run-data/desktop/`。真实 DSH 重载和模型执行未作为夹具测试结论。
+- 允许环回的受影响 Python 套件：**66 passed、1 skipped**（49.24 秒）。首次全量为 206 passed、2 skipped、37 failed，
+  根因为新派发来源代码调用 `_route` 漏传参数，已修正；失败日志保留在 `plugin-management-full.log`，最终复跑使用 `plugin-management-verified.log`。
+- 修复后的统一完整门禁：**243 passed、2 skipped**（139.92 秒），使用上述统一命令并将 basetemp 改为 `plugin-management-verified`。
+- Qt Release 构建及部署通过；隔离 GUI smoke 实际打开「插件管理」，截图 `plugin-ui/capture/plugins.png` 已检查。
+  wheel 离线构建通过且校验包含 `src/tools.js` 与 `client.js` 等插件资源；首次沙箱 TEMP 构建被权限拦截，改用项目临时目录后成功。
+
+## 2026-10-29 父控独立实装复验（0.2.1 / DSH 插件 0.3.0）
+
+- 在真实 Conductor 前台使用会话选择弹层，手动选择并保存父会话
+  `session-bcbb1460-39d1-4240-ac39-fc898678a3e9`，原生回读通过；窗口重启后选择保留。
+  截图：`.run-data/tests/0.2.1/dsh-plugin-parent/manual-session-bridge-final.png`。
+- DSH 在该父会话下执行开发 a1/a2/a3，父控独立复现并拒绝了 outbox 并发/批次竞态和
+  `expected_revision` 协议问题，再通过正式整改派发收口。a3 原生工具 126 次，已排空、无待审批。
+  路由始终为 `magpie / auto/deepseek-v4.1-flash / max`。
+- 父控对最终源码复跑现有套件：Python `tests/test_bridge_control.py tests/test_panel.py`
+  使用 `-k 'not transfer and not native_session_http'`，**45 passed、2 deselected**；Node 使用正向用例名
+  白名单（含 `operation contract`，不含两项原生导入用例），**21 passed、0 failed、0 skipped**。
+  精确命令和日志：`.run-data/tests/0.2.1/dsh-plugin-parent/a3-final/python.log`、`node.log`。
+  父控未使用子端 Python 目录模式 shim；环回测试在允许本机 HTTP 的执行环境通过。
+- 通过 DSH 插件页真实开关重载，运行态指纹与源码 20 个运行文件一致：
+  `sha256:005e407f7079508a4a17ce879de52dcac2f450c25cfc528a7f58b5c1d7da8082`。
+  新激活实例 `plugin-ae6c458b-59dd-4fab-93b4-f7f7863c2c84` 自动注册，outbox 无积压/缺口。
+- 真实已安装插件控制面验收全部通过：主动心跳持续推进；空闲超过 10 秒时会话及模型快照仍新鲜；
+  `mcp.status`、`catalog.refresh`、`plugin.prepare_reload` 返回真实成功回执；省略 revision 与显式
+  null 重放得到同一 operation；真实服务换端口/令牌后同插件自动重新注册并恢复快照。
+  不注入模拟插件事件、不改生产队列；完整证据：
+  `.run-data/tests/0.2.1/dsh-plugin-parent/live-installed-plugin-acceptance.json`。
+- 恢复真实 GUI 后重新观察到心跳与指定父会话；新版本原生任务
+  `dsh-plugin-loaded-smoke-20261028-a1` 的子会话为
+  `session-369a69aa-ca5a-412b-9e26-e1457d5222fe`，12 次实际工具调用、标准 JSON 交付且排空。
+  父控独立确认随机内容 37 字节完全匹配，SHA-256 为
+  `bbdd81044b1cd99bc6847b57fc6b53c9d47dd4d417736d346190772173c7bfc3`，交付 schema 复验通过。
+  证据：`a3-final/smoke-proof.json` 和两个 `*-status.json`。
+- 范围与限制：没有执行真实会话迁移。首轮 DSH 及父控一次错误的负向 Node 名称过滤，曾运行既有
+  离线导入/transfer 单测；失败/偏差记录保留，最终正向过滤复验已排除这些用例。
+  当前安装只作为执行器（`mcp.enabled=false`），成功的 `mcp.status` 不代表 DSH 主控 MCP 生命周期、
+  真实提权审批或其他宿主重连已经验收。旧插件实例的 stale 连接保留为历史，不伪装为在线。
+
+## 2026-10-28 DSH 插件桥接控制面 `expected_revision` 互通整改（0.2.1，a3）
+
+基线仍为 HEAD `8f084fc` 加本会话未提交改动；本轮只处理复审发现的一项 major（控制协议
+`expected_revision` 的 null/省略不一致），不迁移、不改 ACL/沙箱/凭据、不重载运行中的插件。
+
+- 根因（先复现再改）：人工调用未观察 revision 时省略该字段，`conductor/bridge_control.py`
+  的 `request.get()` 得到 `None`，把它作为 `expected_revision: null` 入队；插件
+  `src/index.js` 的命令循环原样透传，而 `src/operations.js::validateOperation` 只接受
+  `undefined|string`，于是普通 `mcp.status` 等命令以 `invalid_args: expected_revision must be a string`
+  失败。复现脚本直接调用真实 `validateOperation`：修复前 `{"ok":false,...}`（`a3-prefix-repro.log`），
+  修复后归一为 `expected_revision: null` 且不抛错（`a3-postfix-repro.log`）。
+  真实证据：父会话 `.run-data/tests/0.2.1/dsh-plugin-parent/live-installed-plugin-invalid-script-args.json`
+  的 `mcp.status` 操作记录 `status=failed, code=invalid_args`。
+- 修复（只改协议边界）：
+  1. `plugins/conductor-dsh/src/operations.js`：`null` 与省略都视为“未声明 CAS”，统一归一为
+     `expected_revision: null`；数字等非字符串仍 `invalid_args`。
+  2. `conductor/bridge_control.py`：在计算幂等 digest 前把 `null` 归一为省略，同 request_id 的两种写法
+     重放原结果而不是 409；入队与 `_public_command` 只输出真实字符串 revision，不再发 null 占位；
+     `null` 之外的非字符串仍 400。
+- 回归（复用既有套件，无新 suite/runner）：
+  - `tests/test_bridge_control.py` 新增
+    `test_optional_expected_revision_treats_omitted_and_null_as_one_request`；既有真实双进程用例改为省略
+    该字段，并让真实 Node 客户端用真实 `validateOperation` 校验服务端下发的命令，断言
+    `operation_validation.ok=true`。
+  - `tests/desktop-plugin.test.mjs` 新增 `operation contract treats an omitted or null expected_revision ...`。
+- 命令与结果（真实日志在 `.run-data/tests/0.2.1/dsh-plugin-live/a3-*`）：
+  1. `.venv\Scripts\python.exe -m pytest tests/test_bridge_control.py -q -p no:cacheprovider --tb=short --basetemp <TEMP>\dsh-a3\basetemp3`
+     → **18 passed**（13.78 秒，含两个真实 Node 子进程用例）。
+  2. `node --test-name-pattern='operation contract|control outbox|control snapshot cadence|control rediscovers|control heartbeat|control receipts' tests/desktop-plugin.test.mjs`
+     → **11 passed、0 failed、0 skipped**（9.35 秒）。
+- 真实服务只读核对（未伪造 heartbeat/state/验收）：控制面 pid 66740、`http://127.0.0.1:48243`、
+  `api_version=bridge-control/1`；在线连接 `connection-6513b1c38c878604` 由 `events.batch` 更新，
+  `last_heartbeat_at` 距采集 1.8 秒，`sessions.snapshot`/`catalog.snapshot` 新鲜，
+  `configured_parent_session_id=session-bcbb1460-39d1-4240-ac39-fc898678a3e9`、`route_ready=true`；
+  另有一条已过期旧实例连接 `connection-7acdf482f528f701`（如实计入 degraded）。
+  证据：`a3-live-readonly.json`。当前安装副本 revision 仍为 `sha256:d31f21f0…`（修复前代码），
+  因此**修复后的实机命令回执仍待父控排空后重载插件验证**；本轮未重载/卸载插件、未重启服务。
+- 运行环境限制：本机 Python 3.14.9 会把 `mode=0o700` 目录创建成连创建者都无法扫描的 ACL，
+  pytest 的 basetemp 因此 `WinError 5`；沿用非产品 `PYTHONPATH=<TEMP>\dsh-a3\shim` 的
+  `sitecustomize.py` 仅把 0o700 换成 Windows 默认模式（不改产品代码、不改断言）。
+  子进程仍不能写 `.run-data`，日志先落 `%TEMP%` 再由工作区文件工具写入。
+- 未运行：会话迁移相关测试（明确排除）、真实模型调用、真实 GUI 验收、插件重载/卸载、控制面重启。
+
+## 2026-10-28 DSH 插件桥接控制面收尾（0.2.1，a2 整改）
+
+基线为 HEAD `8f084fc` 加本会话开始前已存在的未提交改动（`conductor/bridge_control.py`、`conductor/panel.py`、
+`plugins/conductor-dsh/src/control.js`、`tests/test_bridge_control.py` 等全部保留）。沿用统一 pytest 入口与
+`tests/desktop-plugin.test.mjs`，只把覆盖加进负责该能力的既有套件，无新 suite、runner、依赖或共享样本副本。
+
+**迁移用例更正（a1 → a2）**：首轮 `node tests/desktop-plugin.test.mjs` 直跑确实包含了既有的
+`native session import` 单测，`test_panel.py` 全选也包含了 `session_transfer` 单测；首轮文档写成“未运行迁移
+相关测试”不准确。首轮没有执行真实会话迁移操作，那些只是既有离线/夹具单测。本轮按复审要求排除：
+Node 使用 `--test-name-pattern`（不含 `native session import` 与可选原生模块检查），面板使用
+`-k 'not transfer and not native_session_http'`。本轮未再运行这些迁移用例，也未修改迁移代码。
+
+- 命令与结果（真实日志在 `.run-data/tests/0.2.1/dsh-plugin-live/a2-*`）：
+  1. `.venv\Scripts\python.exe -m pytest tests/test_bridge_control.py -q -p no:cacheprovider --tb=short --basetemp <tmp>\basetemp`
+     → **17 passed**（13.39 秒）。
+  2. `.venv\Scripts\python.exe -m pytest tests/test_bridge_control.py tests/test_panel.py -k 'not transfer and not native_session_http' ...`
+     → **44 passed、2 deselected**（29.21 秒）。
+  3. `node --test-name-pattern='Python and native|native progress|control outbox|control snapshot cadence|control rediscovers|control heartbeat|control receipts|approval client|approval wait|offline installation|queued cancellation|global discovery|model busy|native mailbox' tests/desktop-plugin.test.mjs`
+     → **19 passed、1 failed、0 skipped**（20 selected；21.2 秒）。唯一失败是既有的离线安装器用例：
+     该用例通过 `spawnSync(..., {encoding:'utf8'})` 使用管道 stdio，本沙箱以 EPERM 拒绝，`status=null`；
+     这是已记录的执行环境边界，不是产品断言失败，父控需在允许子进程管道的标准环境复跑。旧失败日志保留。
+- 本轮整改（先复现再改；详见 `control.js` / `index.js`）：
+  1. **outbox 落盘串行化**：旧实现固定 `${file}.tmp`，并发 append/ack/flush 互相 rename，30 个并发 append
+     仅 4 个 fulfilled（ENOENT），标准 Node 入口还出现 EPERM rename。现所有状态变更与落盘在单一 mutation 队列
+     中完成，落盘复用 `util.atomicWrite`（随机临时名 + Windows EPERM/EBUSY 重试）；写失败回滚内存状态。
+     `takeBatch`（以及保留给直接调用方的 `markSent`）在 HTTP 前持久化“可能已送达”，压缩只合并 `lastSent`
+     之后的未发送事件；`nextSeq` 随压缩窗口精确续接，不再产生空洞。并发 flush 由 `flushQueue` 串行化，
+     append/ack 仍可在网络等待期间前进。
+  2. **新激活序号命名空间**：outbox 文件持久化 `plugin_instance_id`。新实例加载时保留全部未确认事件的
+     `event_id`/payload，从 1 重编号并标记未发送，`acked_seq` 归零；不再继承旧实例 ack 下限。同一实例内
+     已发送/结果不明的事件保持原 seq/event_id 重试；`gap_from` 只丢弃服务端已确认的下界，不重排可能已送达
+     的事件。覆盖旧 ack>0 且有未确认回执的新实例重载、服务端已接受但响应丢失、正常重启回读。
+  3. **快照新鲜度**：`SnapshotCadence` 按协商 `stale_after_seconds` 的一半续发 `sessions.snapshot`（默认 10 秒
+     TTL → 5 秒），空闲且 revision 不变也不会过期；`catalog.snapshot` 用完整 payload 签名（含
+     `generated_at`/`expires_at`）比较，同 `catalog_revision` 只更新过期时间也会发布，并按 30 秒有界续新。
+     注册/重连后 `reset()` 强制重发两类快照。覆盖空闲超过 TTL、同 revision 新 expires_at、服务重启重发。
+  4. **服务换端口/轮换令牌恢复**：`#call` 传输失败时只重读一次发现文件；仅令牌轮换且端点不变时重试一次；
+     `base_url`/`instance_id` 变化则失效连接并由心跳重置退避、重新注册，注册后强制重发快照并继续同一 outbox。
+     同一实例短暂网络错误不重排任务、不伪造 ack。真实 Node 客户端 + 真实 Python 服务端测试覆盖停机后
+     不同 loopback 端口、令牌轮换、注册/快照/outbox 继续。
+  5. 测试竞态修正：真实 Node 客户端写 `ready.json`/`result.json` 改为临时文件 + rename，pytest 侧
+     `wait_for_json` 等到完整 JSON；消除 `exists()` 与写入之间的空文件竞态。
+  6. **flush 选择/标记竞态**：`flushEvents` 原先同步 `nextBatch()` 后再排队 `markSent()`；若延迟落盘的
+     `persist()` 占住队列，期间排队的 append 可能压缩/重编号未发送窗口，flush 仍发送已从 outbox 删除的旧对象，
+     ack 其旧最大序号后会误删从未发送的关键回执。现 `takeBatch()` 在一次 mutation 中完成“选择连续批次 +
+     标记 sent + 落盘 + 返回不可变 wire 快照”，flush 不再持有可被并发压缩改写的对象。新增 Node 回归用延迟
+     `fs.rename` 调度复现该交错；父端原 probe 复验为 `transmitted=2`、`critical_receipt_transmitted=true`、
+     `acked_seq=2`、`pending=0`、`ok=true`（见 `a2-probe-flush-race.json`；父端 probe 脚本未改）。
+- 父端原 probe 复验（项目路径放在 `%TEMP%`，因为本会话子进程不能写 `.run-data`；probe 脚本本身未改）：
+  `node .run-data/probe-outbox.mjs <tmp>` → 30/30 并发 append fulfilled、disk 30 项；新激活
+  `restored_ack=0`、`first_pending_seq=1`、保留 `retained-receipt`，`ok=true`（`a2-probe-outbox.json`）。
+- 真实服务只读核对（不伪造 heartbeat/state）：本机控制面 pid 24096、`http://127.0.0.1:45424`、
+  `api_version=bridge-control/1` 仍在线；`/health`、`/sessions`、`/models`、`/mcp` 正常返回，
+  `connections=[]`、`sessions.reason=no_sessions_snapshot`、`configured_parent_session_id=session-bcbb1460-39d1-4240-ac39-fc898678a3e9`。
+  当前安装插件 revision 仍为 `sha256:db8bd848…`（早于本轮改动），presence 仍报
+  `control_plane.discovery=discovery_missing`，`outbox_pending=3`；因此**实机注册、2 秒心跳与快照续新尚待父控
+  排空活动执行后重载插件验证**。本轮未重载/卸载承载任务的插件，未重启服务，未改配置、凭据或 ACL。
+  证据：`.run-data/tests/0.2.1/dsh-plugin-live/a2-live-readonly.json`。
+- 运行环境限制（沿用首轮已定位结论，不重复耗时诊断）：本会话子进程对 `.run-data/` 无写权限，pytest basetemp
+  与 Node 临时目录放在 harness 允许的 `%TEMP%` 子目录，日志由工作区文件工具落盘；Python 3.14 的 0o700
+  basetemp 问题继续只通过既有 `%TEMP%\dsh-bmWqP6\dsh-shim`（非产品代码、不改断言）规避；管道 stdio 子进程
+  仍被沙箱拒绝。未因这些边界改 ACL、沙箱策略、凭据或产品权限。
+- 未运行：会话迁移相关测试（本轮明确排除）、真实模型调用、真实 GUI 验收、真实插件重载/卸载、控制面服务重启。
+
+## 2026-10-28 补丁版本 0.2.1
+
+主程序/Python 核心、桌面 CMake/Rust 包与锁文件同步为 0.2.1；MCP/能力描述使用 Python 包版本，Qt 界面和应用版本使用 CMake 版本。DSH 插件保持独立版本 0.3.0；历史安装目录、协议/schema 版本与旧验收记录不变。Release 构建通过；现有 `tests/test_mcp_stdio.py::test_stdio_initialize_plan_and_unknown_field` 使用 `.run-data/tests/0.2.1/version`，1 passed。仅版本调整未新增测试、未重复全量业务验收或清理历史产物。
+
+## 2026-10-28 会话弹层与折叠布局修复
+
+沿用 Qt --smoke-output / --smoke-transfer 和 	ests/conftest.py::make_workbench_fixture 的 7 任务夹具，无新 suite、runner 或依赖。使用 scripts/build-desktop.ps1 构建后，串行运行 1500×940、1024×760，输出 .run-data/ui/0.2.0/layout-repair/{wide,narrow}；同一夹具只允许一个桌面服务，不能并发启动。
+
+- 修复前已复现长标题/250 项会话撑满弹层、原生折叠状态不进入折叠记录；用户截图进一步复现层级折叠隐藏详情后造成整页纵向散开。
+- 现有 smoke 补充弹层宽高/锚点/滚动/Esc/键盘选择，刷新夹在两次点击之间、原生展开状态同步、折叠后保留选中任务详情及顶端布局；不再把详情隐藏视作正确行为。整栏标题按钮收起、工具栏恢复和宽度保持继续覆盖。
+- 顶栏与窗口按钮为 35px，顶部通栏拖拽带 15px，分别比原值增加 3px；原生命中、按钮排除、边缘缩放、最大化/还原/关闭沿用现有 chrome 检查。此次只修改 Qt UI；未重跑 Python 全量套件或模型执行。
+- 最终宽/窄 smoke 的 hierarchy、migration、chrome、workbench、connections、close 检查通过，已实际打开并检查折叠截图。修复版已部署；真实项目原生双击收起后跨刷新仍为 Collapsed，详情/时间线保留；真实会话列表弹层截图位于同目录 real-session-picker.png。现场界面操作未发送模型请求，人工验收仍由用户确认。
+
 ## 2026-10-27 原生会话发现、选择桥接与 Codex → DSH 导入
 
 开发前工作区已提交为 `dd53c9e`。维护现有 `test_session_transfer`、`test_panel`、`desktop-plugin.test.mjs` 和原 Qt smoke；原生目录夹具归并到 conftest，没有新增独立 suite/runner，没有把真实聊天复制为 fixture。原离线转换、权限、项目隔离、旧轮次隔离和业务状态机覆盖保留。
@@ -77,13 +353,15 @@ New-Item -ItemType Directory -Force .run-data/tests/0.2.0 | Out-Null
 | Conductor 自重启、运行时目录与恢复 | test_mcp_stdio、test_panel、desktop-plugin.test.mjs；现有 GUI smoke --smoke-restart / --smoke-reload | 真工作进程更换与新代码加载、原绑定/只读/审批/尝试保留、项目隔离、崩溃遗留发现文件恢复、活实例拒绝、A/B/A幂等和双宿主解析/写入失败恢复。一键重启只改临时夹具里的 Conductor 代次并保留其他服务器的密钥；不改用户主目录或调用模型 |
 | worktree、依赖集成与 Windows ACL 准备 | test_workspaces | 真实临时 Git 仓库与目录 ACL；不改用户项目 ACL |
 | 本地面板 HTTP | test_panel | 真 loopback HTTP、临时账本；不等于可见 UI |
+| 桥接控制面 `/api/bridge/v1`（注册、快照、心跳事件、命令/操作、幂等、outbox） | test_bridge_control、desktop-plugin.test.mjs | 真实 Python 服务端与真实 JS 客户端双进程环回合同；ack 先落盘、outbox 串行落盘与并发 append/ack/flush、按 plugin_instance 重置序号、结果不明同 seq/event_id 重试、空闲快照 TTL 续新、同 catalog revision 新 expires_at、服务换端口/令牌重发现、令牌角色边界、体积上限、失败重放保持原状态码；夹具不代表已安装插件实机注册，不派发模型 |
 | 连接验证与会话详情 | test_panel、test_adapters、test_mcp_stdio；原 GUI --smoke-output 的 connections.json | DSH/MCP 心跳、独立实例、Codex 原生轮次与工作区隔离、过期/旧轮不推测、主动验证、点击 Harness/会话；不代表模型账号可用或原生续聊 |
 | 会话离线转换与桌面导出 | test_session_transfer、test_panel；原 GUI --smoke-transfer | 合成 Codex/Claude/DSH 明文合同、分支与顺序、源只读/不覆盖、权限和预览指纹；实际离线包不代表目标原生恢复 |
 | 审批持久化、父聊天路由、争用与失效 | test_approvals、test_panel | 原生审批用夹具；覆盖真实 SQLite 多连接与 HTTP 三种令牌 |
 | DSH 审批客户端与多项目插件 | 现有 desktop-plugin.test.mjs，由 test_adapters 调用 | 关联指纹、取消、回执、离线安装/升级、多项目动态发现、父会话隔离与全局并发上限；不调用模型或原生提权 |
 | 上游拒绝分类与历史失败重评估 | test_adapters、desktop-plugin.test.mjs、test_fsm_integration_mock、test_mcp_stdio；共享 failure-cases.json | Python/JS 分类一致、旧 executor 保留、有审计恢复、证据/配置失效、原主控与预算守卫；夹具不代表供应商恢复 |
 | Rust / Qt 原生框架 | scripts/build-desktop.ps1；桌面 --smoke-output | 实际原生 Release、真实账本窗口与隔离审批夹具；不自动点击允许 |
-| Agent 树、任务阶段、依赖与自适应窗格 | test_panel；现有 GUI --smoke-output；conftest.make_workbench_fixture | 验证历史父会话来源、多阶段与缺失元数据；GUI 检查真实筛选/节点点击/布局边界 |
+| Agent 树、任务阶段、依赖与交付 | test_panel、test_state_hub_and_diagnostics；现有 GUI --smoke-output；conftest.make_workbench_fixture | 覆盖最近派发、工具进度触发状态版本更新、DSH 回传入账、重试后查阅旧交付、直达任务详情及窄窗操作按钮文字边界 |
+| 按执行尝试查看 Agent 消息 | test_panel、test_codex_executor_and_models；现有 GUI --smoke-output | 用原生格式夹具覆盖 Codex 回执关联、DSH 中间与最终回复刷新、Codex 和 Cursor CLI 结构化消息、重试后回看及跨任务拒绝 |
 | Cursor 主控与取消后恢复 | test_mcp_stdio、test_fsm_integration_mock、test_schemas | host=cursor 与 Codex 默认绑定隔离；cursor:default 在父聊天验收；cancelled/drained 的 resume 不消耗两类预算、不自动派发并冻结 DSH 路由。不改游戏账本，不调用模型 |
 | 父子 Agent skills 与通信模板 | test_schemas；scripts/sync-agent-skills.py --check；skill-creator quick_validate.py | 模板匹配实际 MCP/schema、便携副本无漂移、隔离账本交付/验收解锁；不调用真实模型 |
 

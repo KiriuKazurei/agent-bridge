@@ -1,0 +1,9 @@
+# session-browser activation.
+#
+# One row, no configuration: the Host half owns no state and the Client half
+# reads the shipped workspace/session stores, so there is nothing to tune.
+# The user's profile patch layer overrides any field here and survives a
+# reinstall.
+- insert:
+    - id: session-browser
+      name: '@local/dsh-session-browser'

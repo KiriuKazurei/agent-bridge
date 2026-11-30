@@ -54,6 +54,8 @@ def _dsh_connection(gateway, now):
                              "cwd": item.get("cwd", "")[:2048] if isinstance(item.get("cwd", ""), str) else "",
                              "state": _text(item.get("state")), "title": _text(item.get("title")),
                              "native_parent_session_id": _text(item.get("native_parent_session_id")),
+                             "active_attempt_ids": item.get('active_attempt_ids', []),
+                             "dispatch_source": None,
                              "source": "plugin_heartbeat", "last_seen": stamp, "tasks": []}
                             for item in sessions[:200]])
     if presence.get("stopping"):
@@ -92,6 +94,10 @@ def _session_history(gateway, dsh, tasks):
                 continue
             runtime, parent = _native_binding(gateway, attempt)
             session_id = runtime.get("native_session_id")
+            if not session_id:
+                matches = [item['session_id'] for item in sessions.values()
+                           if attempt['attempt_id'] in item.get('active_attempt_ids', [])]
+                session_id = matches[0] if len(matches) == 1 else None
             if not isinstance(session_id, str) or not session_id or (session_id not in sessions and len(sessions) >= 200):
                 continue
             if session_id not in sessions:
@@ -100,14 +106,52 @@ def _session_history(gateway, dsh, tasks):
                     "source": "ledger_history", "last_seen": None, "connection_status": "unverified", "tasks": []}
             sessions[session_id]["tasks"].append({"task_id": task["task_id"], "title": task["title"], "status": task["status"],
                                                    "attempt_id": attempt["attempt_id"], "attempt_status": attempt["status"]})
+            # Dispatch-time identity, not today's owner after a handoff. Old attempts stay unknown.
+            if isinstance(runtime.get('dispatch_source'), dict):
+                sessions[session_id]['dispatch_source'] = runtime['dispatch_source']
     dsh["sessions"] = list(sessions.values())
 
 
-def connection_snapshot(gateway, *, now=None):
-    now = time.time() if now is None else now
+def _executor_connection(executor_id: str, label: str, harness: str, avail: dict, now: float) -> dict:
+    available = bool(avail.get("available"))
+    return {
+        "id": executor_id,
+        "label": label,
+        "kind": "executor",
+        "harness": harness,
+        "status": "connected" if available else "offline",
+        "detail": avail.get("reason") or ("执行器已就绪（支持代码/图片/视频多模态任务）" if available else "执行器未就绪"),
+        "source": "adapter_probe",
+        "last_seen": now if available else None,
+        "age_seconds": 0 if available else None,
+        "sessions": [],
+        "capabilities": avail.get("capabilities", {}),
+        "probe_supported": False,
+    }
+
+
+def connection_snapshot(gateway, *, now=None, use_cache: bool = False, ttl: float = 2.0):
+    if use_cache and now is None:
+        cached = getattr(gateway, "_connection_snapshot_cache", None)
+        if cached is not None and time.monotonic() - cached[0] < ttl:
+            return cached[1]
+    now_value = time.time() if now is None else now
+    result = _build_connection_snapshot(gateway, now_value)
+    if now is None:
+        gateway._connection_snapshot_cache = (time.monotonic(), result)
+    return result
+
+
+def _build_connection_snapshot(gateway, now):
     agents = [{"id": "conductor:desktop", "label": "Conductor 桌面服务", "kind": "service", "status": "connected",
                "detail": "本地 API 已响应；不代表外部 Harness 已连接", "source": "local_api", "last_seen": now,
                "age_seconds": 0, "pid": os.getpid(), "probe_supported": False}, _dsh_connection(gateway, now)]
+    if hasattr(gateway.registry, "cursor"):
+        agents.append(_executor_connection("cursor:agent", "Cursor Agent", "cursor", gateway.registry.cursor.availability(), now))
+    if hasattr(gateway.registry, "antigravity"):
+        agents.append(_executor_connection("antigravity:executor", "Antigravity (Agy)", "antigravity", gateway.registry.antigravity.availability(), now))
+    if hasattr(gateway.registry, "codex"):
+        agents.append(_executor_connection("codex:executor", "Codex CLI / Executor", "codex", gateway.registry.codex.availability(), now))
     tasks = gateway.ledger.list_tasks()[:500]
     _session_history(gateway, agents[1], tasks)
     controllers = read_controller_presence(gateway, now)

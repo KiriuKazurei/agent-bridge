@@ -12,6 +12,125 @@ import pytest
 from conductor.panel import create_server
 
 
+def test_plugin_install_remove_and_failed_remove_restore(tmp_path, monkeypatch):
+    from conductor import plugin_manager as pm
+    profile = tmp_path / 'profile'; profile.mkdir()
+    project = tmp_path / 'project'; project.mkdir()
+    manifest = {'dependencies': {'other': '1'}, 'dsh': {'profile': {'bundles': ['other']}}}
+    (profile / 'package.json').write_text(json.dumps(manifest), encoding='utf-8')
+    (profile / 'cordis.patch.yml').write_text('# retained\n', encoding='utf-8')
+    result = pm.manage(profile, project, 'install')
+    assert result['ok'] and Path(result['backup']).is_dir()
+    assert json.loads((Path(result['backup']) / 'package.json').read_text()) == manifest
+    installed = profile / 'node_modules/conductor-dsh'
+    assert (installed / 'src/tools.js').is_file()
+    assert (installed / 'client.js').is_file()
+    custom_patch = (profile / 'cordis.patch.yml').read_text().replace('maxActive: 4', 'maxActive: 2')
+    (profile / 'cordis.patch.yml').write_text(custom_patch, encoding='utf-8')
+    assert pm.manage(profile, project, 'install')['ok']
+    assert (profile / 'cordis.patch.yml').read_text() == custom_patch
+    before = (profile / 'package.json').read_bytes()
+    original_write = pm._atomic_write
+    failed = False
+    def fail_once(path, data):
+        nonlocal failed
+        if path == profile / 'cordis.patch.yml' and not failed:
+            failed = True
+            raise OSError('injected write failure')
+        return original_write(path, data)
+    monkeypatch.setattr(pm, '_atomic_write', fail_once)
+    result = pm.manage(profile, project, 'remove')
+    assert not result['ok'] and result['restored']
+    assert (profile / 'package.json').read_bytes() == before
+    assert (installed / 'src/tools.js').is_file()
+    result = pm.manage(profile, project, 'remove')
+    assert result['ok'] and not installed.exists()
+    assert json.loads((profile / 'package.json').read_text()) == manifest
+    assert (profile / 'cordis.patch.yml').read_text() == '# retained\n'
+
+
+def test_plugin_recovery_survives_corrupt_manifest_after_process_crash(tmp_path, monkeypatch):
+    from conductor import plugin_manager as pm
+    profile = tmp_path / 'profile'; profile.mkdir()
+    project = tmp_path / 'project'; project.mkdir()
+    original = '{"dsh":{"profile":{"bundles":[]}}}'
+    (profile / 'package.json').write_text(original)
+    (profile / 'cordis.patch.yml').write_text('')
+    write = pm._atomic_write
+    def crash(path, data):
+        if path == profile / 'package.json':
+            path.write_text('corrupt interrupted write')
+            raise KeyboardInterrupt()
+        write(path, data)
+    monkeypatch.setattr(pm, '_atomic_write', crash)
+    with pytest.raises(KeyboardInterrupt):
+        pm.manage(profile, project, 'install')
+    monkeypatch.setattr(pm, '_atomic_write', write)
+    result = pm.manage(profile, project, 'recover')
+    assert result['restored']
+    assert (profile / 'package.json').read_text() == original
+    assert not (profile / 'node_modules/conductor-dsh').exists()
+
+
+def test_plugin_manager_refuses_active_attempts(tmp_path):
+    from conductor import plugin_manager as pm
+    profile = tmp_path / 'profile'; profile.mkdir()
+    project = tmp_path / 'project'
+    mailbox = project / '.conductor/dsh'; mailbox.mkdir(parents=True)
+    (mailbox / 'a.request.json').write_text('{}')
+    (profile / 'package.json').write_text('{"dsh":{"profile":{"bundles":[]}}}')
+    (profile / 'cordis.patch.yml').write_text('')
+    with pytest.raises(ValueError, match='排空'):
+        pm.manage(profile, project, 'install')
+    assert not (profile / 'node_modules/conductor-dsh').exists()
+
+
+def test_plugin_management_http_uses_human_scope_and_discovered_profile(gateway, tmp_path, monkeypatch):
+    home = tmp_path / 'dsh'; profile = home / 'profiles/desktop'; profile.mkdir(parents=True)
+    monkeypatch.setenv('DSH_HOME', str(home))
+    (profile / 'package.json').write_text('{"dsh":{"profile":{"bundles":[]}}}')
+    (profile / 'cordis.patch.yml').write_text('')
+    server, token, _ = create_server(gateway, desktop=True)
+    thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
+    def call(method, route, auth, body=None):
+        request = Request(f'http://127.0.0.1:{server.server_port}' + route,
+            data=json.dumps(body).encode() if body else None, method=method,
+            headers={'Authorization': 'Bearer ' + auth, 'Content-Type': 'application/json'})
+        with urlopen(request, timeout=15) as response:
+            return json.load(response)
+    try:
+        assert not call('GET', '/api/plugins', token)['plugins'][0]['installed']
+        for auth in (token, server.plugin_token):
+            with pytest.raises(HTTPError) as error:
+                call('POST', '/api/plugins/manage', auth, {'profile': str(profile), 'action': 'install'})
+            assert error.value.code == 403
+        assert call('POST', '/api/plugins/manage', server.human_token, {'profile': str(profile), 'action': 'install'})['ok']
+        assert call('GET', '/api/plugins', token)['plugins'][0]['installed']
+        assert call('POST', '/api/plugins/manage', server.human_token, {'profile': str(profile), 'action': 'remove'})['ok']
+        assert not call('GET', '/api/plugins', token)['plugins'][0]['installed']
+    finally:
+        server.shutdown(); server.server_close(); thread.join(timeout=5)
+
+
+def test_session_origin_uses_dispatch_identity_and_exact_attempt(gateway):
+    from conductor.connections import connection_snapshot
+    gateway.plan_apply('origin-plan', 'v1', **chain_plan())
+    gateway.dispatch('origin-run', 't1')
+    attempt = gateway.ledger.latest_attempt('t1')
+    source = {'host': 'codex', 'session_id': 'original-codex-chat', 'task_id': 't1', 'brain_id': 'original-brain'}
+    gateway.ledger.update_attempt(attempt['attempt_id'], executor_ref='dsh:desktop',
+        runtime_json=json.dumps({'dispatch_source': source}))
+    root = gateway.registry.desktop.root; root.mkdir(parents=True, exist_ok=True)
+    (root / 'presence.json').write_text(json.dumps({'updated_at': 99, 'sessions': [
+        {'session_id': 'worker', 'state': 'working', 'active_attempt_ids': [attempt['attempt_id']]},
+        {'session_id': 'manual', 'state': 'idle', 'dispatch_source': source}]}))
+    sessions = next(a for a in connection_snapshot(gateway, now=100)['agents'] if a['id'] == 'dsh:desktop')['sessions']
+    worker = next(s for s in sessions if s['session_id'] == 'worker')
+    manual = next(s for s in sessions if s['session_id'] == 'manual')
+    assert worker['dispatch_source'] == source and worker['tasks'][0]['task_id'] == 't1'
+    assert manual['dispatch_source'] is None and manual['tasks'] == []
+
+
 def test_native_session_http_lists_unregistered_and_limits_mutations_to_human(tmp_path, monkeypatch):
     from tests.conftest import native_session_homes as native_homes
     from tests.conftest import make_project, make_gateway
@@ -134,10 +253,23 @@ def test_workbench_distinguishes_delegation_dependencies_and_historical_binding(
     assert by_id["t2"]["upstream"] == ["t1"] and by_id["t2"]["upstream_accepted"] == 0
     assert by_id["t2"]["worker_id"] is None  # Task dependencies never invent Agent children.
     assert by_id["t1"]["phase"]["kind"] == "workflow_stage" and by_id["t1"]["phase"]["percent"] is None
+    route = view["routing"]["attempts"][0]
+    assert route["attempt_id"] == request["attempt_id"]
+    assert route["source"]["session_id"] == controller["session_id"]
+    assert route["executor"] == "dsh:desktop"
+    assert route["parent_session_id"] == "historical-native-parent"
+    assert route["native_session_id"] == "session-native-test"
+    assert route["dispatch_state"] == "delivered"
+    assert view["routing"]["totals"] == {"attempts": 1, "delivered": 1, "uncertain": 0, "not_delivered": 0}
     (root / (request["attempt_id"] + ".running.json")).unlink()
+    attempt = gateway.ledger.latest_attempt("t1")
+    runtime = json.loads(attempt["runtime_json"])
+    gateway.ledger.update_attempt(attempt["attempt_id"], runtime_json=json.dumps({**runtime, "dispatch_state": "unknown"}))
     view = build_workbench(gateway, graph)
     assert not any(a["kind"] == "native_parent" for a in view["agents"])
     assert next(a for a in view["agents"] if a["kind"] == "worker")["relationship"] == "dispatch"
+    assert view["routing"]["attempts"][0]["dispatch_state"] == "unknown"
+    assert view["routing"]["totals"] == {"attempts": 1, "delivered": 0, "uncertain": 1, "not_delivered": 0}
 
 
 def test_workbench_uses_revised_dependencies_and_keeps_cancelled_history(gateway):
@@ -400,6 +532,15 @@ def test_workbench_mixed_phases_and_incomplete_session_metadata(tmp_path):
         view = build_workbench(gateway, gateway.graph_get())
         tasks = {t["task_id"]: t for t in view["tasks"]}
         assert tasks["demo-b"]["pending_approvals"] == 1
+        assert tasks["demo-b"]["next_action"] == "human_approval"
+        assert tasks["demo-a"]["next_action"] == "executor"
+        assert tasks["demo-review"]["next_action"] == "controller_review"
+        assert tasks["demo-aggregate"]["next_action"] == "dependencies"
+        newest, previous = view["routing"]["attempts"][:2]
+        assert view["latest_dispatch"]["attempt_id"] == newest["attempt_id"]
+        gateway.ledger.update_attempt(newest["attempt_id"], runtime_json=json.dumps({"dispatch_state": "unknown"}))
+        updated = build_workbench(gateway, gateway.graph_get())
+        assert updated["latest_dispatch"]["attempt_id"] == previous["attempt_id"]
         assert tasks["demo-a"]["phase"]["index"] == 2
         assert tasks["demo-aggregate"]["upstream_accepted"] == 0 and len(tasks["demo-aggregate"]["upstream"]) == 2
         assert tasks["demo-aggregate"]["phase"]["index"] == 1
@@ -411,6 +552,188 @@ def test_workbench_mixed_phases_and_incomplete_session_metadata(tmp_path):
         assert view["progress"] == {"accepted": 1, "total": 6, "cancelled": 1}
     finally:
         gateway.ledger.close()
+
+
+def test_workbench_keeps_live_progress_and_a_delivery_after_retry(tmp_path):
+    from conductor.panel_routes import build_state_payload
+    from conductor.state_hub import StateHub
+    from tests.conftest import make_workbench_fixture, ok_delivery
+
+    gateway = make_workbench_fixture(tmp_path)
+    try:
+        attempt = "demo-a-a1"
+        root = gateway.registry.desktop.root
+        state_file = root / (attempt + ".state.json")
+        delivery_file = root / (attempt + ".delivery.json")
+        runtime = {"dispatch_state": "delivered", "agent_name": attempt, "delivery_path": str(delivery_file)}
+        gateway.ledger.update_attempt(attempt, runtime_json=json.dumps(runtime))
+        hub = StateHub()
+        before, _ = hub.observe_payload(build_state_payload(gateway))
+        state_file.write_text(json.dumps({"attempt_id": attempt, "status": "working",
+                                         "native_tool_calls": 3, "native_tool_results": 2,
+                                         "native_progress": {"last_event_at": 10, "pending_tools": 1,
+                                                             "current_tool": {"tool_name": "shell"}}}), encoding="utf-8")
+        payload = build_state_payload(gateway)
+        assert hub.observe_payload(payload) == (before + 1, True)
+        view = payload["workbench"]
+        projected = next(t for t in view["tasks"] if t["task_id"] == "demo-a")
+        assert projected["status"] == "running"
+        assert projected["live_progress"]["native_tool_results"] == 2
+        assert projected["live_progress"]["native_progress"]["current_tool"]["tool_name"] == "shell"
+
+        result = {**ok_delivery("returned result"), "task_id": "demo-a", "attempt_id": attempt}
+        delivery_file.write_text(json.dumps(result), encoding="utf-8")
+        state_file.write_text(json.dumps({"attempt_id": attempt, "status": "completed", "drained": True}), encoding="utf-8")
+        payload = build_state_payload(gateway)
+        assert hub.observe_payload(payload) == (before + 2, True)
+        assert next(t for t in payload["workbench"]["tasks"] if t["task_id"] == "demo-a")["status"] == "completed"
+        retry = gateway.ledger.insert_attempt({"attempt_id": "demo-a-a2", "task_id": "demo-a", "seq": 2,
+                                               "executor_ref": "dsh:desktop", "status": "running"})
+        view = build_state_payload(gateway)["workbench"]
+        assert view["latest_delivery"]["attempt_id"] == attempt
+        assert view["latest_delivery"]["summary"] == "returned result"
+        assert view["latest_delivery"]["received_at"]
+        assert retry["attempt_id"] != view["latest_delivery"]["attempt_id"]
+        server, token, _ = create_server(gateway, desktop=True)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            response = Request(f"http://127.0.0.1:{server.server_port}/api/task?id=demo-a",
+                               headers={"Authorization": "Bearer " + token})
+            with urlopen(response, timeout=4) as stream:
+                detail = json.load(stream)
+            assert detail["delivery"] is None
+            assert detail["deliveries"][0]["delivery"] == result
+        finally:
+            server.shutdown()
+            server.server_close()
+    finally:
+        gateway.ledger.close()
+
+
+def test_attempt_messages_follow_native_sources_without_mixing_turns(tmp_path, monkeypatch):
+    from tests.conftest import make_workbench_fixture, native_session_homes, session_transcript
+
+    gateway = make_workbench_fixture(tmp_path)
+    project = gateway.context.project_path
+    _, dsh, codex_log = native_session_homes(tmp_path, monkeypatch, project)
+    task_id, attempt_id, prompt = "demo-a", "demo-a-a1", "Implement the interface for demo-a"
+    gateway.ledger.update_attempt(attempt_id, prompt_snapshot=prompt, runtime_json=json.dumps({
+        "cwd": str(project), "dispatch_state": "delivered", "native_session_id": "session-native",
+        "dispatch_source": {"host": "codex", "session_id": "codex-demo"},
+    }))
+    header = {"type": "session", "version": 4, "id": "session-native", "cwd": str(project)}
+    dsh_log = dsh / "sessions/project/session-native/session.v4.jsonl"
+    reply = lambda text: {"type": "assistant/message", "data": {"turn": 1, "message": {
+        "content": [{"type": "text", "text": text}, {"type": "thinking", "text": "private reasoning"}]}}}
+    dsh_rows = [header, {"type": "user/message", "data": {"content": [{"type": "text", "text": prompt}]}},
+                {"type": "turn/start", "data": {"turn": 1}}, reply("DSH progress")]
+    session_transcript(dsh_log.parent, dsh_rows, dsh_log.name)
+    row = lambda item: {"type": "response_item", "payload": item}
+    event = lambda kind, turn: {"type": "event_msg", "payload": {"type": kind, "turn_id": turn}}
+    assistant = lambda text: row({"type": "message", "role": "assistant", "phase": "commentary",
+                                  "content": [{"type": "output_text", "text": text}]})
+    codex_rows = [
+        {"type": "session_meta", "payload": {"id": "codex-demo", "cwd": str(project)}},
+        event("task_started", "related"),
+        row({"type": "function_call", "name": "mcp__conductor__conductor_dispatch", "call_id": "call-1"}),
+        row({"type": "function_call_output", "call_id": "call-1", "output": json.dumps({
+            "content": [{"type": "text", "text": json.dumps({"task_id": task_id, "attempt_id": attempt_id})}]
+        })}), assistant("Codex progress"), event("task_complete", "related"),
+        event("task_started", "unrelated"), assistant("unrelated Codex chat"),
+    ]
+    session_transcript(codex_log.parent, codex_rows, codex_log.name)
+    server, token, _ = create_server(gateway, desktop=True)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        def messages(task=task_id, attempt=attempt_id):
+            url = f"http://127.0.0.1:{server.server_port}/api/task/transcript?id={task}&attempt={attempt}"
+            with urlopen(Request(url, headers={"Authorization": "Bearer " + token}), timeout=4) as stream:
+                return json.load(stream)["messages"]
+
+        assert [(m["kind"], m["text"]) for m in messages()] == [
+            ("dispatch", prompt), ("intermediate", "Codex progress"), ("intermediate", "DSH progress")]
+        dsh_rows.extend([reply("DSH final"), {"type": "turn/end", "data": {
+            "turn": 1, "reason": {"kind": "completed"}}},
+            {"type": "user/message", "data": {"content": "unrelated DSH chat"}}, reply("exclude me")])
+        session_transcript(dsh_log.parent, dsh_rows, dsh_log.name)
+        assert [(m["kind"], m["text"]) for m in messages()][-2:] == [
+            ("intermediate", "DSH progress"), ("final", "DSH final")]
+        cli_attempt = "demo-a-a2"
+        gateway.ledger.insert_attempt({"attempt_id": cli_attempt, "task_id": task_id, "seq": 2,
+                                       "executor_ref": "codex:cli", "status": "running"})
+        gateway.ledger.update_attempt(cli_attempt, prompt_snapshot=prompt, runtime_json=json.dumps({
+            "cwd": str(project), "dispatch_state": "delivered", "mode": "cli",
+        }))
+        logs = project / ".conductor" / "artifacts" / cli_attempt
+        logs.mkdir(parents=True)
+        session_transcript(logs, [
+            {"type": "item.completed", "item": {"type": "agent_message", "text": "CLI progress"}},
+            {"type": "item.completed", "item": {"type": "reasoning", "text": "private"}},
+            {"type": "item.completed", "item": {"type": "agent_message", "text": "CLI final"}},
+            {"type": "turn.completed"},
+        ], "codex.stdout.log")
+        assert [m["text"] for m in messages(attempt=cli_attempt)] == [prompt, "CLI progress", "CLI final"]
+        assert messages()[-1]["text"] == "DSH final"
+        codex_rows[5:5] = [
+            row({"type": "function_call", "name": "mcp__conductor__conductor_dispatch", "call_id": "other-call"}),
+            row({"type": "function_call_output", "call_id": "other-call",
+                 "output": {"task_id": task_id, "attempt_id": cli_attempt}}),
+        ]
+        session_transcript(codex_log.parent, codex_rows, codex_log.name)
+        assert not any(m["source"] == "Codex 主控" for m in messages())
+        with pytest.raises(HTTPError) as error:
+            messages(task="demo-b")
+        assert error.value.code == 409
+    finally:
+        server.shutdown()
+        server.server_close()
+        gateway.ledger.close()
+
+
+def test_cursor_attempt_transcript_reads_intermediate_and_final_ndjson(tmp_path):
+    from conductor.attempt_transcript import attempt_transcript
+    from tests.conftest import make_workbench_fixture, session_transcript
+
+    gateway = make_workbench_fixture(tmp_path)
+    try:
+        task_id, attempt_id = "demo-a", "demo-a-a2"
+        gateway.ledger.insert_attempt({"attempt_id": attempt_id, "task_id": task_id, "seq": 2,
+                                       "executor_ref": "cursor:cli", "status": "running"})
+        gateway.ledger.update_attempt(attempt_id, prompt_snapshot="Cursor instruction", runtime_json=json.dumps({
+            "cwd": str(gateway.context.project_path), "dispatch_state": "delivered", "mode": "cli",
+        }))
+        logs = gateway.context.project_path / ".conductor" / "artifacts" / attempt_id
+        logs.mkdir(parents=True)
+        rows = [{"type": "assistant", "timestamp_ms": 100, "message": {"content": [{"type": "text", "text": "Cursor pro"}]}},
+                {"type": "assistant", "timestamp_ms": 150, "model_call_id": "call-1",
+                 "message": {"content": [{"type": "text", "text": "Cursor progress"}]}},
+                {"type": "tool_call", "tool_call": {"path": "omit this"}}]
+        session_transcript(logs, rows, "cursor.stdout.log")
+        assert [(m["kind"], m["text"]) for m in attempt_transcript(gateway, task_id, attempt_id)["messages"]] == [
+            ("dispatch", "Cursor instruction"), ("intermediate", "Cursor progress")]
+        rows.extend([{"type": "assistant", "message": {"content": [{"type": "text", "text": "Cursor final"}]}},
+                     {"type": "result", "subtype": "success", "result": "Cursor progress\nCursor final"}])
+        session_transcript(logs, rows, "cursor.stdout.log")
+        assert [(m["kind"], m["text"]) for m in attempt_transcript(gateway, task_id, attempt_id)["messages"]][-2:] == [
+            ("intermediate", "Cursor progress"), ("final", "Cursor final")]
+    finally:
+        gateway.ledger.close()
+
+
+def test_workbench_bridge_uses_saved_pair_and_rejects_stale_route(gateway):
+    from conductor.panel_routes import build_state_payload
+
+    gateway.config.dsh_session_id = "dsh-parent"
+    marker = gateway.ledger.root / "session-bridge.json"
+    marker.write_text(json.dumps({"codex_session_id": "selected-chat", "native_session_id": "dsh-parent"}), encoding="utf-8")
+    bridge = build_state_payload(gateway)["bridge"]
+    assert bridge["controller_session_id"] == "selected-chat"
+    assert bridge["executor_session_id"] == "dsh-parent"
+    assert bridge["binding_status"] == "bound"
+    gateway.config.dsh_session_id = "changed-parent"
+    assert build_state_payload(gateway)["bridge"]["binding_status"] == "mismatch"
 
 
 def test_desktop_plugin_and_human_scopes(gateway):

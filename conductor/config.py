@@ -31,6 +31,24 @@ pi_use_shell_launch = false
 workbuddy_agent_kind = "workbuddy"
 workbuddy_launch = "workbuddy"
 workbuddy_use_shell_launch = false
+cursor_exec_mode = "auto"
+cursor_agent_bin = "cursor-agent"
+cursor_default_model = ""
+cursor_extra_args = []
+cursor_exchange_dir = ""
+antigravity_exec_mode = "auto"
+antigravity_cli_bin = "agy"
+antigravity_exchange_dir = ""
+codex_exec_mode = "auto"
+codex_cli_bin = "codex"
+codex_default_model = ""
+codex_default_provider = ""
+codex_reasoning_effort = ""
+codex_sandbox = "workspace-write"
+codex_extra_args = []
+codex_exchange_dir = ""
+media_max_image_bytes = 52428800
+media_max_video_bytes = 524288000
 review_commands = []
 """
 
@@ -61,6 +79,24 @@ class ConductorConfig:
     workbuddy_agent_kind: str = "workbuddy"
     workbuddy_launch: str = "workbuddy"
     workbuddy_use_shell_launch: bool = False
+    cursor_exec_mode: str = "auto"
+    cursor_agent_bin: str = "cursor-agent"
+    cursor_default_model: str = ""
+    cursor_extra_args: list[str] = field(default_factory=list)
+    cursor_exchange_dir: str = ""
+    antigravity_exec_mode: str = "auto"
+    antigravity_cli_bin: str = "agy"
+    antigravity_exchange_dir: str = ""
+    codex_exec_mode: str = "auto"
+    codex_cli_bin: str = "codex"
+    codex_default_model: str = ""
+    codex_default_provider: str = ""
+    codex_reasoning_effort: str = ""
+    codex_sandbox: str = "workspace-write"
+    codex_extra_args: list[str] = field(default_factory=list)
+    codex_exchange_dir: str = ""
+    media_max_image_bytes: int = 52428800
+    media_max_video_bytes: int = 524288000
     review_commands: list[str] = field(default_factory=list)
 
     def public(self) -> dict:
@@ -75,6 +111,19 @@ class ConductorConfig:
             "max_active_workers": self.max_active_workers,
             "workspace_mode": self.workspace_mode,
             "herdr_pane_configured": bool(self.herdr_pane),
+            "cursor_exec_mode": self.cursor_exec_mode,
+            "cursor_agent_bin": self.cursor_agent_bin,
+            "cursor_default_model": self.cursor_default_model,
+            "antigravity_exec_mode": self.antigravity_exec_mode,
+            "antigravity_cli_bin": self.antigravity_cli_bin,
+            "codex_exec_mode": self.codex_exec_mode,
+            "codex_cli_bin": self.codex_cli_bin,
+            "codex_default_model": self.codex_default_model,
+            "codex_default_provider": self.codex_default_provider,
+            "codex_reasoning_effort": self.codex_reasoning_effort,
+            "codex_sandbox": self.codex_sandbox,
+            "media_max_image_bytes": self.media_max_image_bytes,
+            "media_max_video_bytes": self.media_max_video_bytes,
             "review_commands": list(self.review_commands),
         }
 
@@ -159,4 +208,20 @@ def config_from_data(data: dict) -> ConductorConfig:
         if not isinstance(config.dsh_reasoning_effort, str):
             raise ValueError("dsh_reasoning_effort must be a string or omitted")
         config.dsh_reasoning_effort = config.dsh_reasoning_effort.strip() or None
+    if config.cursor_exec_mode not in {"auto", "cli", "mailbox"}:
+        raise ValueError("cursor_exec_mode must be auto, cli, or mailbox")
+    if config.antigravity_exec_mode not in {"auto", "cli", "mailbox"}:
+        raise ValueError("antigravity_exec_mode must be auto, cli, or mailbox")
+    if config.codex_exec_mode not in {"auto", "cli", "mailbox"}:
+        raise ValueError("codex_exec_mode must be auto, cli, or mailbox")
+    if config.codex_sandbox not in {"", "read-only", "workspace-write", "danger-full-access"}:
+        raise ValueError("codex_sandbox must be '', read-only, workspace-write, or danger-full-access")
+    if not isinstance(config.cursor_extra_args, list) or any(not isinstance(item, str) for item in config.cursor_extra_args):
+        raise ValueError("cursor_extra_args must be a list of strings")
+    if not isinstance(config.codex_extra_args, list) or any(not isinstance(item, str) for item in config.codex_extra_args):
+        raise ValueError("codex_extra_args must be a list of strings")
+    for key in ("media_max_image_bytes", "media_max_video_bytes"):
+        value = getattr(config, key)
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1024:
+            raise ValueError(key + " must be an integer >= 1024")
     return config

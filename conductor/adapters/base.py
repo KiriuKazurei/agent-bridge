@@ -14,9 +14,11 @@ REPORT_FORMAT = (
     "完成所有操作后，将完整 UTF-8 JSON 写入 delivery_path；若工具支持，先写同目录临时文件再原子替换。"
     "仅在全部操作结束后写最终交付，不要把草稿放到最终路径。"
     "字段：task_id、attempt_id 必须使用本次标识；summary 为交付摘要；files 为改动路径数组；"
-    "diff_stat 为字符串；commands 仅允许 command/exit_code/output_path，不允许 note 等额外键；"
+    "diff_stat 为字符串（纯媒体任务可为空字符串）；commands 仅允许 command/exit_code/output_path，不允许 note 等额外键；"
     "exit_code 已知时必须是实际整数，未知时省略，不能写 null 或伪造 0；说明统一写入 summary。"
-    "checklist 为 item/ok 对象数组。不要只在终端打印交付；不要读取或复用旧交付。"
+    "checklist 为 item/ok 对象数组。若产出图片、视频、音频等多模态文件，请将文件保存至 media_output_dir（或任务工作区内），"
+    "并在 artifacts 数组中登记每项的 artifact_id/kind/path/mime_type/size_bytes/sha256（禁止把 Base64 塞入 delivery.json）。"
+    "不要只在终端打印交付；不要读取或复用旧交付。"
     "禁止用 README 或任何白名单外文件作权限探针；权限阻碍时停止验证并如实报告。"
 )
 
@@ -44,12 +46,24 @@ def render_prompt(envelope: dict) -> str:
     validate_envelope(envelope)
     criteria = "\n".join(f"- {item}" for item in envelope["acceptance_criteria"])
     requirements = ", ".join(envelope["requirement_ids"])
+    extra = []
+    if envelope.get("task_type"):
+        extra.append(f"task_type: {envelope['task_type']}")
+    if envelope.get("media_output_dir"):
+        extra.append(f"media_output_dir: {envelope['media_output_dir']}")
+    extra_header = ("\n".join(extra) + "\n") if extra else ""
+    media_sections = ""
+    if envelope.get("inputs"):
+        media_sections += "\n## inputs\n" + json.dumps(envelope["inputs"], ensure_ascii=False, indent=2) + "\n"
+    if envelope.get("media_spec"):
+        media_sections += "\n## media_spec\n" + json.dumps(envelope["media_spec"], ensure_ascii=False, indent=2) + "\n"
     return (
         "# Conductor Task\n"
         f"task_id: {envelope['task_id']}\n"
         f"attempt_id: {envelope['attempt_id']}\n"
         f"executor: {envelope['executor']}\n"
-        f"requirements: {requirements}\n\n"
+        f"requirements: {requirements}\n"
+        f"{extra_header}\n"
         f"delivery_path: {envelope.get('delivery_path', '')}\n\n"
         "## goal\n"
         f"{envelope['goal']}\n\n"
@@ -58,7 +72,8 @@ def render_prompt(envelope: dict) -> str:
         "## out_of_scope\n"
         f"{envelope['out_of_scope']}\n\n"
         "## acceptance_criteria\n"
-        f"{criteria}\n\n"
+        f"{criteria}\n"
+        f"{media_sections}\n"
         "## report_format\n"
         f"{envelope['report_format']}\n"
     )
@@ -75,6 +90,10 @@ def build_envelope(
     acceptance_criteria: list[str],
     executor: str,
     delivery_path: str | None = None,
+    task_type: str | None = None,
+    inputs: list[dict] | None = None,
+    media_spec: dict | None = None,
+    media_output_dir: str | None = None,
 ) -> dict:
     envelope = {
         "task_id": task_id,
@@ -89,6 +108,14 @@ def build_envelope(
     }
     if delivery_path is not None:
         envelope["delivery_path"] = delivery_path
+    if task_type:
+        envelope["task_type"] = task_type
+    if inputs:
+        envelope["inputs"] = inputs
+    if media_spec:
+        envelope["media_spec"] = media_spec
+    if media_output_dir:
+        envelope["media_output_dir"] = media_output_dir
     validate_envelope(envelope)
     return envelope
 

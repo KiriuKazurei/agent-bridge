@@ -10,7 +10,8 @@
         "command",
         "log",
         "diff",
-        "note"
+        "note",
+        "artifact"
       ]
     },
     "command": {
@@ -27,6 +28,16 @@
     },
     "execute": {
       "type": "boolean"
+    },
+    "sha256": {
+      "type": "string"
+    },
+    "mime_type": {
+      "type": "string"
+    },
+    "size_bytes": {
+      "type": "integer",
+      "minimum": 0
     }
   }
 }

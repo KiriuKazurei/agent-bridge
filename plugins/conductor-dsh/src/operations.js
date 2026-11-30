@@ -26,8 +26,11 @@ export function validateOperation(request) {
   if (target?.host !== undefined && !['dsh', 'codex', 'cursor'].includes(target.host)) {
     throw bridgeError('invalid_args', 'target.host must be dsh, codex or cursor', { status: 400 });
   }
-  if (expected_revision !== undefined && typeof expected_revision !== 'string') {
-    throw bridgeError('invalid_args', 'expected_revision must be a string', { status: 400 });
+  // `null` and an omitted field are the same protocol fact (no CAS requested).
+  // The control plane may send either spelling for a command whose caller did
+  // not observe a revision; both must pass this validator.
+  if (expected_revision !== undefined && expected_revision !== null && typeof expected_revision !== 'string') {
+    throw bridgeError('invalid_args', 'expected_revision must be a string or null', { status: 400 });
   }
   if (parameters === null || typeof parameters !== 'object' || Array.isArray(parameters)) {
     throw bridgeError('invalid_args', 'parameters must be an object', { status: 400 });

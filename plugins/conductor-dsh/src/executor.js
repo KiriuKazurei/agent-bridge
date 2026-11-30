@@ -101,6 +101,57 @@ export class Executor {
   get project() { return this.binding.root; }
 
   /**
+   * The session rows this executor owns for the control plane: the project root
+   * and its own task worktrees only. A foreign cwd is never folded in, and an
+   * active attempt is attributed to the session that actually holds it — a
+   * second attempt in the same project does not inherit another session's id.
+   */
+  sessionsSnapshot() {
+    const root = path.resolve(this.project);
+    const rows = [];
+    for (const agent of this.ctx.agents.list()) {
+      const cwd = agent?.session?.header?.cwd;
+      if (typeof cwd !== 'string' || !cwd) continue;
+      const resolved = path.resolve(cwd);
+      const relative = path.relative(root, resolved);
+      const inside = resolved === root || relative === ''
+        || (!relative.startsWith('..') && !path.isAbsolute(relative)
+          && relative.split(path.sep)[0] === '.conductor' && relative.split(path.sep)[1] === 'worktrees');
+      if (!inside) continue;
+      const pending = this.approvals?.pendingOf?.(agent.id) ?? { ids: [] };
+      const attempts = [];
+      let dispatchSource = null;
+      for (const [attempt, entry] of this.active) {
+        if (entry?.agent?.id !== agent.id && entry?.agent !== agent) continue;
+        attempts.push(attempt);
+        if (dispatchSource === null && entry?.provenance && typeof entry.provenance === 'object') {
+          dispatchSource = entry.provenance;
+        }
+      }
+      const header = agent.session.header ?? {};
+      const role = header.origin === 'subagent' || typeof header.parentSession === 'string'
+        ? 'execution_child'
+        : this.binding?.bound?.dsh_parent_session === agent.id ? 'execution_parent' : 'other';
+      rows.push({
+        session_id: agent.id,
+        native_parent_session_id: typeof header.parentSession === 'string' ? header.parentSession : null,
+        project_path: root,
+        cwd,
+        role,
+        state: pending.ids.length > 0 ? 'awaiting_approval'
+          : agent.status === 'running' ? 'working'
+            : agent.status === 'idle' ? 'idle' : 'unknown',
+        bindable: role !== 'execution_child',
+        blocked_reason: role === 'execution_child' ? 'subagent or child session' : null,
+        active_attempt_ids: attempts,
+        pending_approval_ids: pending.ids,
+        dispatch_source: dispatchSource,
+      });
+    }
+    return rows;
+  }
+
+  /**
    * One native dispatch for one claimed attempt. Never retried here: a failure
    * publishes facts and lets the core decide about a bounded retry.
    */

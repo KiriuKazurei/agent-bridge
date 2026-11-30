@@ -2,12 +2,13 @@
 #include <QtWidgets>
 #include <functional>
 #include "elidedlabel.h"
+#include "sessioncombobox.h"
 
 class MigrationView : public QWidget {
     QString sourcePath, outputPath, operationId;
     QJsonObject inspected;
     QComboBox *sourceHarness = new QComboBox, *targetHarness = new QComboBox;
-    QComboBox *nativeSources = new QComboBox;
+    QComboBox *nativeSources = new SessionComboBox;
     QPushButton *refreshNative = new QPushButton("刷新原生会话"), *importNative = new QPushButton("导入到 DSH");
     QCheckBox *allProjects = new QCheckBox("其他项目");
     QString nativeOperationId;

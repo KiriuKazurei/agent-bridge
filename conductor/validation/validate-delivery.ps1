@@ -10,6 +10,17 @@ try {
     if ($delivery.task_id -ne $context.task_id -or $delivery.attempt_id -ne $context.attempt_id) {
         throw 'Delivery task_id/attempt_id does not match this attempt'
     }
+    if ($null -ne $delivery.artifacts) {
+        foreach ($art in $delivery.artifacts) {
+            if (-not (Test-Path -LiteralPath $art.path -PathType Leaf)) {
+                throw "Artifact file not found: $($art.path)"
+            }
+            $fileInfo = Get-Item -LiteralPath $art.path
+            if ($fileInfo.Length -le 0) {
+                throw "Artifact file is empty: $($art.path)"
+            }
+        }
+    }
     @{valid=$true;task_id=$delivery.task_id;attempt_id=$delivery.attempt_id} | ConvertTo-Json -Compress
     exit 0
 } catch {

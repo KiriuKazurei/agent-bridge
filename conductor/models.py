@@ -66,6 +66,7 @@ def _type_ok(schema: dict, data) -> bool:
         "array": lambda v: isinstance(v, list),
         "string": lambda v: isinstance(v, str),
         "integer": lambda v: isinstance(v, int) and not isinstance(v, bool),
+        "number": lambda v: isinstance(v, (int, float)) and not isinstance(v, bool),
         "boolean": lambda v: isinstance(v, bool),
         "null": lambda v: v is None,
     }
@@ -81,6 +82,11 @@ def validate_schema(schema: dict, data, label: str) -> None:
         return
     if isinstance(data, str) and "minLength" in schema and len(data) < schema["minLength"]:
         raise ConductorError("invalid_args", f"{label} 过短")
+    if isinstance(data, (int, float)) and not isinstance(data, bool):
+        if "minimum" in schema and data < schema["minimum"]:
+            raise ConductorError("invalid_args", f"{label} 不能小于 {schema['minimum']}")
+        if "maximum" in schema and data > schema["maximum"]:
+            raise ConductorError("invalid_args", f"{label} 不能大于 {schema['maximum']}")
     if isinstance(data, dict):
         props = schema.get("properties", {})
         if schema.get("additionalProperties") is False:
@@ -96,6 +102,8 @@ def validate_schema(schema: dict, data, label: str) -> None:
     if isinstance(data, list):
         if "minItems" in schema and len(data) < schema["minItems"]:
             raise ConductorError("invalid_args", f"{label} 至少需要 {schema['minItems']} 项")
+        if "maxItems" in schema and len(data) > schema["maxItems"]:
+            raise ConductorError("invalid_args", f"{label} 最多允许 {schema['maxItems']} 项")
         item_schema = schema.get("items")
         if item_schema:
             for index, item in enumerate(data):
@@ -121,7 +129,7 @@ def validate_evidence(data) -> list:
                 raise ConductorError("evidence_invalid", f"evidence[{index}] 缺少 command")
             if "exit_code" in item and not isinstance(item["exit_code"], int):
                 raise ConductorError("evidence_invalid", f"evidence[{index}].exit_code 必须是整数")
-        if kind in {"log", "diff"} and not item.get("path"):
+        if kind in {"log", "diff", "artifact"} and not item.get("path"):
             raise ConductorError("evidence_invalid", f"evidence[{index}] 缺少 path")
     return data
 
@@ -130,6 +138,6 @@ def evidence_is_verifiable(items: list) -> bool:
     for item in items:
         if item["kind"] == "command" and item.get("exit_code") == 0 and item.get("command"):
             return True
-        if item["kind"] in {"log", "diff"} and item.get("path"):
+        if item["kind"] in {"log", "diff", "artifact"} and item.get("path"):
             return True
     return False

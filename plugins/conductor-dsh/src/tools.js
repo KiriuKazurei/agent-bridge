@@ -15,18 +15,40 @@ const STATUS_OUTPUT = {
 
 const jsonText = (value, pretty = false) => JSON.stringify(value, null, pretty ? 2 : 0);
 
+/**
+ * The Host validates a raw JSON-schema object at the tool boundary. Authoring
+ * shorthand (`{ field: { type, required } }`) is convenient to read but is not
+ * a schema the model can see; required fields must sit in the object-level
+ * `required` array and must not remain inside a property definition.
+ */
+function schema(fields) {
+  const properties = {};
+  const required = [];
+  for (const [name, definition] of Object.entries(fields ?? {})) {
+    const { required: isRequired, ...rest } = definition;
+    properties[name] = rest;
+    if (isRequired === true) required.push(name);
+  }
+  return {
+    type: 'object',
+    additionalProperties: false,
+    properties,
+    ...(required.length ? { required } : {}),
+  };
+}
+
 export function registerTools({ ctx, service, logger }) {
   const disposers = [];
 
   disposers.push(ctx.tools.register({
     name: 'conductor_dsh_status',
     description: 'Report the layered Conductor bridge status for this DSH profile: installation/loaded revision, project consumer lock, native parent session, model catalog freshness, native approvals, control plane, DSH-owned MCP connection and route cooling. Every group is reported separately; the roll-up is not a fact. Read-only: never dispatches a model or a task.',
-    parameters: {
+    parameters: schema({
       include_json: {
         type: 'boolean',
         description: 'Also return the full JSON document as a second field.',
       },
-    },
+    }),
     output: {
       schema: STATUS_OUTPUT,
       render: (_args, value) => [{ type: 'text', text: value.text }],
@@ -45,7 +67,7 @@ export function registerTools({ ctx, service, logger }) {
   disposers.push(ctx.tools.register({
     name: 'conductor_dsh_models',
     description: 'List the model directory this DSH runtime reported for the bound Conductor project, with revision, expiry, per-provider completeness and per-model declared capabilities. Capability fields that the source did not report are null and are never inferred from a model name. Read-only: never runs an inference. The directory read uses the runtime\'s loaded adapters; an adapter whose catalog lives remotely may query its provider during this read — the refresh therefore reports allow_provider_network alongside the revision.',
-    parameters: {
+    parameters: schema({
       refresh: {
         type: 'boolean',
         description: 'Refresh the directory first. Reaching a provider requires allow_provider_network.',
@@ -59,7 +81,7 @@ export function registerTools({ ctx, service, logger }) {
         description: 'Limit a refresh to these provider identifiers.',
         items: { type: 'string' },
       },
-    },
+    }),
     output: {
       schema: STATUS_OUTPUT,
       render: (_args, value) => [{ type: 'text', text: value.text }],
@@ -83,7 +105,7 @@ export function registerTools({ ctx, service, logger }) {
   disposers.push(ctx.tools.register({
     name: 'conductor_dsh_bridge_operation',
     description: 'Run one Conductor bridge management operation and return its receipt: catalog.refresh, mcp.status, mcp.ensure, mcp.refresh_tools, mcp.reconnect, mcp.stop, runtime.restart, plugin.prepare_reload. Operations are idempotent per request_id and are executed on this plugin only; a foreign host (Codex/Cursor) answers external_host_action_required because only that host can rebuild its own MCP client. Never accepts a shell, JS or script payload.',
-    parameters: {
+    parameters: schema({
       request_id: {
         type: 'string',
         description: 'Idempotency key for this logical action. Reuse it when retrying; the same id with different content is rejected.',
@@ -113,7 +135,7 @@ export function registerTools({ ctx, service, logger }) {
         type: 'object',
         description: 'Type-specific parameters. Only catalog.refresh accepts fields (provider_ids, allow_provider_network); every other type takes {}.',
       },
-    },
+    }),
     output: {
       schema: {
         type: 'object',
@@ -150,7 +172,7 @@ export function registerTools({ ctx, service, logger }) {
   disposers.push(ctx.tools.register({
     name: 'conductor_dsh_diagnostic',
     description: 'Export a redacted Conductor bridge diagnostic report (identity, versions, layered health, model directory, sessions, MCP lifecycle, correlation ids). Tokens, API keys, prompts, model responses, tool arguments/results and approval command text are removed. With action=snapshot it only reads and exports nothing.',
-    parameters: {
+    parameters: schema({
       action: {
         type: 'string',
         required: true,
@@ -161,7 +183,7 @@ export function registerTools({ ctx, service, logger }) {
         type: 'string',
         description: 'Project whose .conductor/dsh/diagnostics directory receives the file. Defaults to the bound project.',
       },
-    },
+    }),
     output: {
       schema: STATUS_OUTPUT,
       render: (_args, value) => [{ type: 'text', text: value.text }],
@@ -180,7 +202,7 @@ export function registerTools({ ctx, service, logger }) {
   disposers.push(ctx.tools.register({
     name: 'conductor_dsh_route',
     description: 'Validate and save the default model route for future Conductor attempts in the bound project. P0 scope is project_future_attempts: it never dispatches a model, never changes an existing attempt, and refuses a stale catalog or an undeclared reasoning effort instead of picking the closest model.',
-    parameters: {
+    parameters: schema({
       provider: { type: 'string', required: true, description: 'Exact provider ID.' },
       model: { type: 'string', required: true, description: 'Exact model ID.' },
       reasoning_effort: {
@@ -192,7 +214,7 @@ export function registerTools({ ctx, service, logger }) {
         description: 'Catalog revision you read; a mismatch is a revision_conflict.',
       },
       session_id: { type: 'string', description: 'Native parent session to bind, when changing it.' },
-    },
+    }),
     output: {
       schema: STATUS_OUTPUT,
       render: (_args, value) => [{ type: 'text', text: value.text }],

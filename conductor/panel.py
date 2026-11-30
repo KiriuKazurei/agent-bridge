@@ -4,66 +4,33 @@ from __future__ import annotations
 import argparse
 import hmac
 import json
+import os
 import secrets
 import sys
-import os
 import threading
-import re
-from pathlib import Path
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.resources import files
-from urllib.parse import urlparse, parse_qs
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
 
+from conductor.bridge_control import BridgeControl
+from conductor.connections import connection_snapshot
 from conductor.context import BrainContext
-from conductor.gateway import build_gateway
 from conductor.errors import ConductorError
-from conductor.workbench import build_workbench
-from conductor.mcp_reload import host_homes, reload_registered_mcp
-from conductor.runtime import request_project_restart
-from conductor.session_transfer import read_session, inspect_transfer, export_transfer, TransferError
-from conductor.connections import connection_snapshot, probe_connection
-from conductor.native_sessions import discover_sessions, queue_import, queue_bridge, operation_status, reconcile_session_operations
-
-
-def _session_transfer(gateway, operation, data):
-    required = {"source_path", "target"}
-    allowed = required | {"harness", "leaf_id"}
-    if operation == "export":
-        required |= {"expected_sha256", "request_id"}
-        allowed |= required
-    if not required <= set(data) or set(data) - allowed:
-        raise ValueError("invalid session transfer fields")
-    if not isinstance(data["source_path"], str) or not Path(data["source_path"]).is_absolute():
-        raise ValueError("source_path must be an explicitly selected absolute file")
-    if data.get("leaf_id") is not None and not isinstance(data["leaf_id"], str):
-        raise ValueError("leaf_id must be a string")
-    try:
-        bundle = read_session(data["source_path"], harness=data.get("harness", "auto"), leaf_id=data.get("leaf_id") or None)
-        report = inspect_transfer(bundle, data["target"])
-        if operation == "inspect":
-            preview = [{**node, "text": node["text"][:4000], "preview_truncated": len(node["text"]) > 4000}
-                       for node in bundle["messages"][:40]]
-            return {"report": report, "messages": preview,
-                    "preview_limited": len(bundle["messages"]) > 40 or any(n["preview_truncated"] for n in preview)}
-        if bundle["source"]["sha256"] != data["expected_sha256"]:
-            raise ConductorError("source_changed", "源会话已变化，请重新检查预览后导出")
-        request_id = data["request_id"]
-        if not isinstance(request_id, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", request_id):
-            raise ValueError("invalid transfer request_id")
-        root = gateway.ledger.root / "session-transfers"
-        output = root / request_id
-        if root.is_symlink() or output.is_symlink() or not output.resolve().is_relative_to(gateway.ledger.root.resolve()):
-            raise ConductorError("transfer_path_rejected", "交接包目录不能重定向到项目账本以外")
-        if output.exists():
-            saved = json.loads((output / "report.json").read_text(encoding="utf-8"))
-            if saved.get("source") != report["source"] or saved.get("target") != report["target"]:
-                raise ConductorError("transfer_conflict", "同一操作 ID 不能导出不同源或目标")
-            report = saved
-        else:
-            report = export_transfer(bundle, output, target=data["target"])
-        return {"report": report, "output_path": str(output)}
-    except (TransferError, OSError) as exc:
-        raise ConductorError("session_transfer_invalid", str(exc)) from exc
+from conductor.gateway import build_gateway
+from conductor.mcp_reload import host_homes
+from conductor.media import resolve_safe_path
+from conductor.native_sessions import reconcile_session_operations
+from conductor.panel_routes import (
+    HUMAN_POST_ROUTES,
+    build_state_payload,
+    handle_locked_post,
+    handle_unlocked_get,
+    handle_unlocked_post,
+    session_transfer as _session_transfer,
+)
+from conductor.state_hub import StateHub
 
 
 def _process_running(pid: int) -> bool:
@@ -71,6 +38,7 @@ def _process_running(pid: int) -> bool:
         return False
     if os.name == "nt":
         import ctypes
+
         kernel = ctypes.WinDLL("kernel32", use_last_error=True)
         kernel.OpenProcess.restype = ctypes.c_void_p
         kernel.CloseHandle.argtypes = [ctypes.c_void_p]
@@ -106,77 +74,225 @@ def _publish_desktop(ledger, descriptor, value):
 def create_server(gateway, port: int = 0, token: str | None = None, *, desktop=False):
     token = token or secrets.token_urlsafe(32)
     lock = threading.RLock()
-    plugin_token = secrets.token_urlsafe(32) if desktop else None
+    # The plugin token is what the DSH plugin authenticates with. It is scoped to
+    # this project and this process, and it is never handed to a model tool.
+    plugin_token = secrets.token_urlsafe(32)
     human_token = secrets.token_urlsafe(32) if desktop else None
+    bridge = BridgeControl(gateway, plugin_token=plugin_token)
+    state_hub = StateHub()
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_args):
             pass
 
-        def send(self, status, data, content_type="application/json; charset=utf-8"):
+        def send(self, status, data, content_type="application/json; charset=utf-8", extra_headers=None):
+            if status == 304:
+                self.send_response(304)
+                self.send_header("Cache-Control", "no-store")
+                for key, val in (extra_headers or {}).items():
+                    self.send_header(key, val)
+                self.end_headers()
+                return
             body = data if isinstance(data, bytes) else json.dumps(data, ensure_ascii=False).encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
-            self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'")
+            self.send_header(
+                "Content-Security-Policy",
+                "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'",
+            )
+            for key, val in (extra_headers or {}).items():
+                self.send_header(key, val)
             self.end_headers()
             self.wfile.write(body)
 
+        def _stream_events(self, qs):
+            try:
+                since = int(qs.get("since_version", ["0"])[0])
+            except ValueError:
+                since = 0
+            once = qs.get("once") == ["1"]
+            self.close_connection = True
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Connection", "close" if once else "keep-alive")
+            self.end_headers()
+            try:
+                current = state_hub.version
+                init_line = f"event: ready\ndata: {json.dumps({'state_version': current})}\n\n"
+                self.wfile.write(init_line.encode("utf-8"))
+                self.wfile.flush()
+                if once:
+                    return
+                last_seen = max(since, current)
+                while True:
+                    new_ver, evt = state_hub.wait_for_change(last_seen, timeout=15.0)
+                    if state_hub._closed:
+                        break
+                    if evt is not None and new_ver > last_seen:
+                        last_seen = new_ver
+                        chunk = f"event: {evt.get('type', 'state_changed')}\ndata: {json.dumps(evt, ensure_ascii=False)}\n\n"
+                        self.wfile.write(chunk.encode("utf-8"))
+                    else:
+                        self.wfile.write(b": heartbeat\n\n")
+                    self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                return
+
         def do_GET(self):
             # Check Host even on HTML to prevent DNS rebinding.
-            if self.headers.get("Host") not in {f"127.0.0.1:{self.server.server_port}", f"localhost:{self.server.server_port}"}:
+            if self.headers.get("Host") not in {
+                f"127.0.0.1:{self.server.server_port}",
+                f"localhost:{self.server.server_port}",
+            }:
                 return self.send(403, {"error": "host_rejected"})
             parsed = urlparse(self.path)
+            qs = parse_qs(parsed.query)
             if parsed.path == "/":
-                return self.send(200, files("conductor").joinpath("web/index.html").read_bytes(), "text/html; charset=utf-8")
+                return self.send(
+                    200,
+                    files("conductor").joinpath("web/index.html").read_bytes(),
+                    "text/html; charset=utf-8",
+                )
             auth = self.headers.get("Authorization", "")
+            if not auth and parsed.path == "/api/events" and qs.get("token"):
+                auth = "Bearer " + qs["token"][0]
             role = self.role(auth)
             if not role:
                 return self.send(401, {"error": "unauthorized"})
+            if parsed.path.startswith("/api/bridge/v1/"):
+                # Long-polled command reads must not hold the shared panel lock.
+                result = bridge.handle_get(parsed.path, qs, role)
+                if result is None:
+                    return self.send(404, {"error": "not_found"})
+                return self.send(result[0], result[1])
+            if parsed.path == "/api/events":
+                if role == "plugin":
+                    return self.send(403, {"error": "plugin_scope_only"})
+                return self._stream_events(qs)
             try:
+                if role != "plugin":
+                    unlocked = handle_unlocked_get(gateway, parsed.path, qs)
+                    if unlocked is not None:
+                        return self.send(unlocked[0], unlocked[1])
                 with lock:
                     if parsed.path == "/api/approval/context":
-                        return self.send(200, gateway.approvals.context(parse_qs(parsed.query).get("native_session_id", [""])[0]))
+                        return self.send(200, gateway.approvals.context(qs.get("native_session_id", [""])[0]))
                     if parsed.path == "/api/approval":
-                        return self.send(200, gateway.approvals.get(parse_qs(parsed.query).get("id", [""])[0]))
+                        return self.send(200, gateway.approvals.get(qs.get("id", [""])[0]))
                     if role == "plugin":
                         return self.send(403, {"error": "plugin_scope_only"})
                     if parsed.path == "/api/approvals":
                         return self.send(200, {"approvals": gateway.approvals.list()})
                     if parsed.path == "/api/connections":
-                        return self.send(200, connection_snapshot(gateway))
-                    if parsed.path == "/api/sessions":
-                        result = discover_sessions(gateway.context.project_path, all_projects=parse_qs(parsed.query).get('scope') == ['all'])
-                        result['config_revision'] = gateway.config.revision
-                        result['route'] = {'provider': gateway.config.dsh_provider, 'model': gateway.config.dsh_model,
-                                           'dsh_session_id': gateway.config.dsh_session_id}
-                        marker = gateway.ledger.root / 'session-bridge.json'
-                        selected = json.loads(marker.read_text(encoding='utf-8')) if marker.exists() else {}
-                        result['route']['codex_session_id'] = selected.get('codex_session_id', '') if selected.get('native_session_id') == gateway.config.dsh_session_id else ''
-                        return self.send(200, result)
+                        fresh = qs.get("fresh") == ["1"]
+                        return self.send(200, connection_snapshot(gateway, use_cache=not fresh))
+                    if parsed.path == "/api/artifact":
+                        return self._serve_artifact(qs)
                     if parsed.path == "/api/state":
-                        graph = gateway.graph_get()
-                        approval_items = gateway.approvals.list()
-                        return self.send(200, {"graph": graph, "workbench": build_workbench(gateway, graph, approval_items), "capabilities": gateway.describe(),
-                            "approvals": approval_items, "project": str(gateway.context.project_path),
-                            "service": {"pid": os.getpid()}, "connections": connection_snapshot(gateway),
-                            "dsh": {"parent_session_id": gateway.config.dsh_session_id,
-                                    "provider": gateway.config.dsh_provider, "model": gateway.config.dsh_model}})
+                        fresh = qs.get("fresh") == ["1"]
+                        payload = build_state_payload(gateway, use_connection_cache=not fresh)
+                        version, _ = state_hub.observe_payload(payload)
+                        etag = f'"v{version}"'
+                        inm = (self.headers.get("If-None-Match") or "").strip()
+                        if inm and inm == etag:
+                            return self.send(304, b"", extra_headers={"ETag": etag})
+                        since_raw = qs.get("since_version", [""])[0]
+                        if since_raw.isdigit() and int(since_raw) == version:
+                            return self.send(
+                                200,
+                                {"unchanged": True, "state_version": version, "checked_at": time.time(),
+                                 "connections": payload["connections"]},
+                                extra_headers={"ETag": etag},
+                            )
+                        payload["state_version"] = version
+                        return self.send(200, payload, extra_headers={"ETag": etag})
                     if parsed.path == "/api/task":
-                        task_id = parse_qs(parsed.query).get("id", [""])[0]
+                        task_id = qs.get("id", [""])[0]
                         gateway.status(task_id)
                         task = gateway._require_task(task_id)
-                        latest = gateway.ledger.latest_delivery(task_id)
-                        return self.send(200, {"task": task, "runtime": gateway._public_task(task)["runtime"],
-                            "attempts": gateway.ledger.list_attempts(task_id),
-                            "reviews": gateway.ledger.list_reviews(task_id), "delivery": latest[1] if latest else None})
+                        attempts = gateway.ledger.list_attempts(task_id)
+                        deliveries = gateway.ledger.list_task_deliveries(task_id)
+                        current_delivery = deliveries[0]["delivery"] if (
+                            attempts and deliveries and deliveries[0]["attempt_id"] == attempts[-1]["attempt_id"]
+                        ) else None
+                        return self.send(
+                            200,
+                            {
+                                "task": task,
+                                "runtime": gateway._public_task(task)["runtime"],
+                                "attempts": attempts,
+                                "reviews": gateway.ledger.list_reviews(task_id),
+                                "delivery": current_delivery,
+                                "deliveries": deliveries,
+                            },
+                        )
                 return self.send(404, {"error": "not_found"})
             except ConductorError as exc:
                 return self.send(409, exc.to_dict())
             except Exception as exc:
                 return self.send(503, {"error": "state_unavailable", "message": str(exc)})
+
+        def _serve_artifact(self, qs):
+            task_id = qs.get("task_id", [""])[0]
+            attempt_id = qs.get("attempt_id", [""])[0]
+            artifact_id = qs.get("artifact_id", [""])[0]
+            if not (task_id and attempt_id and artifact_id):
+                return self.send(400, {"error": "invalid_args", "message": "缺少 task_id、attempt_id 或 artifact_id"})
+            delivery = gateway.ledger.get_delivery_by_attempt(attempt_id)
+            if not delivery or delivery.get("task_id") != task_id:
+                return self.send(404, {"error": "not_found"})
+            art = next((item for item in delivery.get("artifacts", []) if item.get("artifact_id") == artifact_id), None)
+            if art is None:
+                return self.send(404, {"error": "not_found"})
+            attempt = next((a for a in gateway.ledger.list_attempts(task_id) if a["attempt_id"] == attempt_id), None)
+            runtime = json.loads((attempt or {}).get("runtime_json") or "{}")
+            roots = [gateway.context.project_path]
+            if runtime.get("cwd"):
+                roots.append(Path(runtime["cwd"]))
+            path = resolve_safe_path(art["path"], roots)
+            if not path.is_file():
+                return self.send(404, {"error": "artifact_missing"})
+            total = path.stat().st_size
+            mime = art.get("mime_type") or "application/octet-stream"
+            range_header = self.headers.get("Range")
+            start, end, status = 0, total - 1, 200
+            if range_header and range_header.startswith("bytes="):
+                spec = range_header[6:].split(",", 1)[0].strip()
+                if "-" in spec:
+                    s_part, e_part = spec.split("-", 1)
+                    start = int(s_part) if s_part else max(0, total - int(e_part))
+                    end = int(e_part) if (s_part and e_part) else total - 1
+                    end = min(end, total - 1)
+                    if start < 0 or start > end or start >= total:
+                        self.send_response(416)
+                        self.send_header("Content-Range", f"bytes */{total}")
+                        self.end_headers()
+                        return
+                    status = 206
+            length = (end - start + 1) if total > 0 else 0
+            self.send_response(status)
+            self.send_header("Content-Type", mime)
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Cache-Control", "no-store")
+            if status == 206:
+                self.send_header("Content-Range", f"bytes {start}-{end}/{total}")
+            self.send_header("Content-Length", str(length))
+            self.end_headers()
+            with path.open("rb") as stream:
+                stream.seek(start)
+                remaining = length
+                while remaining > 0:
+                    chunk = stream.read(min(262144, remaining))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    remaining -= len(chunk)
 
         def role(self, auth):
             for name, value in (("read", token), ("plugin", plugin_token), ("human", human_token)):
@@ -184,16 +300,58 @@ def create_server(gateway, port: int = 0, token: str | None = None, *, desktop=F
                     return name
             return None
 
+        def bridge_post(self, route, role):
+            def refuse(status, code, message, details=None):
+                return self.send(
+                    status,
+                    {
+                        "ok": False,
+                        "request_id": None,
+                        "error": {
+                            "code": code,
+                            "message": message,
+                            "source": "conductor",
+                            "retryable": False,
+                            "retry_at": None,
+                            "details": details,
+                        },
+                    },
+                )
+
+            if role is None:
+                return refuse(401, "unauthorized", "缺少有效令牌")
+            limit = bridge.body_limit(route)
+            try:
+                size = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                size = -1
+            if size <= 0:
+                return refuse(400, "invalid_args", "需要 JSON 请求体")
+            if size > limit:
+                self.close_connection = True
+                return refuse(413, "invalid_args", f"请求体超过 {limit} 字节", {"bytes": size, "limit": limit})
+            if self.headers.get("Content-Type", "").split(";")[0] != "application/json":
+                return refuse(400, "invalid_args", "Content-Type 必须是 application/json")
+            result = bridge.handle_post(route, self.rfile.read(size), role)
+            if result is None:
+                return self.send(404, {"error": "not_found"})
+            if 200 <= result[0] < 300:
+                state_hub.bump("bridge_event")
+            return self.send(result[0], result[1])
+
         def do_POST(self):
-            if self.headers.get("Host") not in {f"127.0.0.1:{self.server.server_port}", f"localhost:{self.server.server_port}"}:
+            if self.headers.get("Host") not in {
+                f"127.0.0.1:{self.server.server_port}",
+                f"localhost:{self.server.server_port}",
+            }:
                 return self.send(403, {"error": "host_rejected"})
             if self.headers.get("Origin"):
                 return self.send(403, {"error": "browser_mutation_rejected"})
             role = self.role(self.headers.get("Authorization", ""))
             route = urlparse(self.path).path
-            expected = "human" if route in {"/api/approvals/decide", "/api/runtime/restart", "/api/runtime/reload",
-                "/api/session-transfers/inspect", "/api/session-transfers/export", "/api/connections/probe",
-                "/api/sessions/import", "/api/sessions/bridge", "/api/sessions/operation"} else "plugin"
+            if route.startswith("/api/bridge/v1/"):
+                return self.bridge_post(route, role)
+            expected = "human" if route in HUMAN_POST_ROUTES else "plugin"
             if not desktop or role != expected:
                 return self.send(403, {"error": "approval_scope_rejected"})
             try:
@@ -203,47 +361,15 @@ def create_server(gateway, port: int = 0, token: str | None = None, *, desktop=F
                 data = json.loads(self.rfile.read(size))
                 if not isinstance(data, dict):
                     raise ValueError("body must be an object")
-                if route == "/api/connections/probe":
-                    if set(data) - {'target', 'session_id'} or data.get('target', 'dsh:desktop') not in {'dsh:desktop', 'codex', 'cursor', 'dsh', 'pi', 'workbuddy'}:
-                        raise ValueError("invalid connection probe target")
-                    if data.get('session_id') is not None and not isinstance(data['session_id'], str):
-                        raise ValueError("session_id must be a string")
-                    # Only reads heartbeat files; do not block task/approval observation while waiting.
-                    return self.send(200, probe_connection(gateway, target=data.get('target', 'dsh:desktop'), session_id=data.get('session_id')))
+                unlocked = handle_unlocked_post(gateway, route, data)
+                if unlocked is not None:
+                    state_hub.bump("probe_completed")
+                    return self.send(unlocked[0], unlocked[1])
                 with lock:
-                    if route == '/api/sessions/import':
-                        if set(data) != {'source_path', 'expected_sha256', 'request_id'}:
-                            raise ValueError('expected source_path, expected_sha256 and request_id')
-                        result = queue_import(gateway, **data)
-                    elif route == '/api/sessions/bridge':
-                        if set(data) != {'request_id', 'codex_session_id', 'dsh_session_id', 'provider', 'model', 'expected_revision'}:
-                            raise ValueError('invalid bridge selection fields')
-                        result = queue_bridge(gateway, **data)
-                    elif route == '/api/sessions/operation':
-                        if set(data) != {'request_id'}:
-                            raise ValueError('expected request_id')
-                        result = operation_status(gateway, data['request_id'], apply_bridge=True)
-                    elif route in {"/api/session-transfers/inspect", "/api/session-transfers/export"}:
-                        result = _session_transfer(gateway, route.rsplit("/", 1)[-1], data)
-                    elif route in {"/api/runtime/restart", "/api/runtime/reload"}:
-                        if set(data) != {"request_id"}:
-                            raise ValueError("expected request_id")
-                        if route.endswith("/reload"):
-                            cursor_home, codex_home = host_homes()
-                            result = reload_registered_mcp(gateway.context.project_path, data["request_id"], cursor_home, codex_home)
-                        else:
-                            result = request_project_restart(gateway.context.project_path, data["request_id"])
-                    elif route == "/api/approvals/request":
-                        result = gateway.approvals.submit(data)
-                    elif route in {"/api/approvals/ack", "/api/approvals/decide"}:
-                        if set(data) != {"approval_id", "fingerprint", "outcome"}:
-                            raise ValueError("expected approval_id, fingerprint, outcome")
-                        if route.endswith("/decide"):
-                            result = gateway.approvals.decide(**data, actor={"kind": "desktop-human"})
-                        else:
-                            result = gateway.approvals.acknowledge(**data)
-                    else:
+                    result = handle_locked_post(gateway, route, data)
+                    if result is None:
                         return self.send(404, {"error": "not_found"})
+                state_hub.bump("mutation", {"route": route})
                 return self.send(200, result)
             except ConductorError as exc:
                 return self.send(409, exc.to_dict())
@@ -256,6 +382,8 @@ def create_server(gateway, port: int = 0, token: str | None = None, *, desktop=F
     server.daemon_threads = True
     server.plugin_token = plugin_token
     server.human_token = human_token
+    server.bridge = bridge
+    server.state_hub = state_hub
     return server, token, lock
 
 
@@ -265,8 +393,13 @@ def main(argv=None):
     parser.add_argument("--port", type=int, default=8766)
     parser.add_argument("--desktop", action="store_true")
     args = parser.parse_args(argv)
-    context = BrainContext.create(args.project, host="codex", owner="panel-observer", session_id="panel",
-                                  access="project_read_only")
+    context = BrainContext.create(
+        args.project,
+        host="codex",
+        owner="panel-observer",
+        session_id="panel",
+        access="project_read_only",
+    )
     gateway = build_gateway(context)
     gateway.connect()
     server, token, lock = create_server(gateway, args.port, desktop=args.desktop)
@@ -274,13 +407,26 @@ def main(argv=None):
     instance = secrets.token_hex(16)
     if args.desktop:
         # Host discovery for the user's DSH plugin. This token cannot make a human decision.
-        _publish_desktop(gateway.ledger, descriptor, {"version": 1, "instance": instance, "pid": os.getpid(),
-            "url": f"http://127.0.0.1:{server.server_port}", "token": server.plugin_token})
+        _publish_desktop(
+            gateway.ledger,
+            descriptor,
+            {
+                "version": 1,
+                "instance": instance,
+                "pid": os.getpid(),
+                "url": f"http://127.0.0.1:{server.server_port}",
+                "token": server.plugin_token,
+            },
+        )
+
         # stdin closure means the Rust owner exited; never stop native DSH tasks.
         def owner_closed():
             sys.stdin.buffer.read()
+            server.state_hub.close()
             threading.Thread(target=server.shutdown, daemon=True).start()
+
         threading.Thread(target=owner_closed, daemon=True).start()
+    server.bridge.publish_discovery(f"http://127.0.0.1:{server.server_port}")
     stop = threading.Event()
 
     def observe():
@@ -289,6 +435,8 @@ def main(argv=None):
                 with lock:
                     gateway._sync_all()
                     reconcile_session_operations(gateway)
+                    payload = build_state_payload(gateway, use_connection_cache=True)
+                server.state_hub.observe_payload(payload)
             except Exception as exc:
                 print(f"observer: {exc}", flush=True)
 
@@ -301,7 +449,9 @@ def main(argv=None):
         server.serve_forever()
     finally:
         stop.set()
+        server.state_hub.close()
         observer.join(timeout=3)
+        server.bridge.remove_discovery()
         server.server_close()
         gateway.ledger.close()
         if args.desktop:

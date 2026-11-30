@@ -55,7 +55,22 @@ class Workbench : public QWidget {
     QCheckBox *history = new QCheckBox("历史会话");
     ElidedLabel *scopeLabel = new ElidedLabel, *selectionTitle = new ElidedLabel;
     QLabel *empty = new QLabel;
+    QFrame *onboardingCard = new QFrame;
+    ElidedLabel *controllerBinding = new ElidedLabel, *executorBinding = new ElidedLabel;
+    QLabel *bridgeHint = new QLabel;
+    QPushButton *copyDispatch = new QPushButton("复制任务模板");
+    QPushButton *editBinding = new QPushButton("Agent 接入");
+    ElidedLabel *dispatchSummary = new ElidedLabel, *dispatchNext = new ElidedLabel;
+    QPushButton *showDispatch = new QPushButton("查看任务");
+    QPushButton *showApproval = new QPushButton("查看审批");
+    QWidget *dispatchRow = new QWidget;
+    QWidget *deliveryRow = new QWidget;
+    ElidedLabel *deliverySummary = new ElidedLabel, *deliveryPreview = new ElidedLabel;
+    QPushButton *showDelivery = new QPushButton("查看结果");
+    QString boundChatId, latestDispatchId;
+    QString latestDeliveryTaskId, latestDeliveryAttemptId, pendingDeliveryAnchor;
     QScrollArea *cardScroll = new QScrollArea;
+    QScrollArea *taskPaneScroll = new QScrollArea;
     QWidget *cardHost = new QWidget;
     QGridLayout *cardLayout = new QGridLayout;
     QSplitter *split = new QSplitter;
@@ -70,6 +85,11 @@ class Workbench : public QWidget {
     QTabWidget *activityTabs = new QTabWidget;
     ElidedLabel *selectionMeta = new ElidedLabel;
     QPlainTextEdit *raw = new QPlainTextEdit;
+    QWidget *transcriptPane = new QWidget;
+    QComboBox *transcriptAttempts = new QComboBox;
+    QPlainTextEdit *transcriptText = new QPlainTextEdit;
+    QString transcriptTask, newestTranscriptAttempt;
+    bool transcriptHasReplies = false;
     DependencyView *dependency = new DependencyView;
     QString selectedId, scopeId;
     QByteArray renderedState, selectedVersion;
@@ -83,7 +103,9 @@ class Workbench : public QWidget {
     void layoutCards();
     void adaptPanels();
     void renderSelection();
+    void renderDispatch();
     void renderTimeline();
+    void updateTranscriptAttempts();
     void selectTask(const QString &id, bool reveal = false);
     void scopeChanged(QTreeWidgetItem *item);
     void resetScope();
@@ -96,8 +118,16 @@ protected:
 public:
     explicit Workbench(QWidget *parent = nullptr);
     std::function<void(QString)> taskSelected;
+    std::function<void(int)> navigateRequested;
+    std::function<void()> transcriptRequested;
     void setState(const QJsonObject &value);
+    void setBridgeState(const QJsonObject &bridge, const QJsonObject &connections);
     void setTaskDetail(const QJsonObject &value);
+    QString visibleTranscriptAttempt() const;
+    void setTranscript(const QJsonObject &value);
+    void inspectTranscript(const QString &attempt);
+    void focusSearch() { search->setFocus(); search->selectAll(); }
+    void openTask(const QString &id) { selectTask(id, true); }
     QString selectedTaskId() const { return selectedId; }
     int taskCount() const { return taskModels.size(); }
     void toggleAgents();

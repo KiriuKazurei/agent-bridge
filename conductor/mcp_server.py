@@ -8,24 +8,37 @@ import sys
 import traceback
 from pathlib import Path
 
+from conductor import __version__
+from conductor.codex_models import discover_codex_models
 from conductor.context import PARENT_HOSTS, BrainContext
 from conductor.errors import ConductorError
 from conductor.gateway import build_gateway
+from conductor.mailbox_worker import worker_claim, worker_complete, worker_inbox
 from conductor.models import load_schema, validate_schema
 from conductor.runtime import RUNTIME_TOOLS, RUNTIME_NAMES
 
 PROTOCOL = "2024-11-05"
 
 TOOLS = [*RUNTIME_TOOLS,
-    ("conductor_connect", "全局入口首次调用必须提供当前项目绝对路径 project_path 和真实父聊天 session_id。host 省略时为 codex；Cursor 主控传 host=cursor。绑定后不可切换项目、host 或会话。固定项目入口可用空参数。Cursor 聊天 ID 与 DSH 父会话 ID 不是同一个身份。", {
+    ("conductor_connect", "全局入口首次调用必须提供当前项目绝对路径 project_path 和真实父聊天 session_id。host 省略时为 codex；Cursor 主控传 host=cursor；Antigravity 主控传 host=antigravity。绑定后不可切换项目、host 或会话。固定项目入口可用空参数。Cursor/Antigravity 聊天 ID 与 DSH 父会话 ID 不是同一个身份。", {
         "project_path": {"type": "string"}, "session_id": {"type": "string"},
-        "owner": {"type": "string"}, "host": {"type": "string", "enum": ["codex", "cursor", "dsh", "pi", "workbuddy"]}}, []),
+        "owner": {"type": "string"}, "host": {"type": "string", "enum": ["codex", "cursor", "antigravity", "dsh", "pi", "workbuddy"]}}, []),
     ("conductor_describe", "返回能力、策略、执行器和已注册主控。", {}, []),
     ("conductor_dsh_configure", "保存当前项目的 DSH 原生父会话和明确选定的 provider/model；不派发任务，不修改其他项目。", {
         "session_id": {"type": "string", "minLength": 1},
         "provider": {"type": "string", "minLength": 1},
         "model": {"type": "string", "minLength": 1},
         "reasoning_effort": {"type": ["string", "null"]}}, ["session_id", "provider", "model"]),
+    ("conductor_codex_models", "列出当前本机 Codex 可用模型、第三方注入目录（model_catalog_json / models_cache.json）与已配置的 model_providers / profiles，方便主控（如 Antigravity）在派发给 Codex 执行器时手动选择模型。", {
+        "include_hidden": {"type": "boolean"},
+        "fetch_remote": {"type": "boolean"},
+        "provider": {"type": "string"}}, []),
+    ("conductor_codex_configure", "保存当前项目的 Codex 执行器默认路由（model / provider / reasoning_effort / exec_mode / sandbox）；不派发任务，不修改 Codex 全局配置。", {
+        "model": {"type": "string"},
+        "provider": {"type": "string"},
+        "reasoning_effort": {"type": "string"},
+        "exec_mode": {"type": "string", "enum": ["auto", "cli", "mailbox"]},
+        "sandbox": {"type": "string", "enum": ["", "read-only", "workspace-write", "danger-full-access"]}}, []),
     ("conductor_config_reload", "无活动/审批/未知执行时刷新磁盘配置；保留当前主控身份，返回生效和磁盘 revision。", {}, []),
     ("conductor_configure", "显式设置未来执行策略并安全刷新；不修改已有任务预算，不启动任务。", {
         "workspace_mode": {"type": "string", "enum": ["worktree", "shared"]},
@@ -179,6 +192,17 @@ TOOLS = [*RUNTIME_TOOLS,
      {"approval_id": {"type": "string"}, "fingerprint": {"type": "string"},
       "outcome": {"type": "string", "enum": ["allowed-once", "rejected"]},
       "user_reply": {"type": "string"}}, ["approval_id", "fingerprint", "outcome", "user_reply"]),
+    ("conductor_worker_inbox", "桌面端执行器（Cursor / Antigravity / Codex）拉取待执行邮箱任务队列，并刷新本地在线心跳。",
+     {"harness": {"type": "string", "enum": ["cursor", "antigravity", "codex"]},
+      "include_claimed": {"type": "boolean"}}, ["harness"]),
+    ("conductor_worker_claim", "桌面端执行器认领指定邮箱尝试，返回完整任务 prompt、cwd 与期望模型。",
+     {"harness": {"type": "string", "enum": ["cursor", "antigravity", "codex"]},
+      "attempt_id": {"type": "string"}}, ["harness", "attempt_id"]),
+    ("conductor_worker_complete", "桌面端执行器在写完 delivery.json（及图片/视频产物）后回报完成或失败，供主控收取交付。",
+     {"harness": {"type": "string", "enum": ["cursor", "antigravity", "codex"]},
+      "attempt_id": {"type": "string"},
+      "status": {"type": "string", "enum": ["completed", "failed"]},
+      "error": {"type": "string"}}, ["harness", "attempt_id", "status"]),
 ]
 
 
@@ -211,6 +235,8 @@ class ConductorMcp:
             "conductor_connect": self._connect,
             "conductor_describe": self._describe,
             "conductor_dsh_configure": self._dsh_configure,
+            "conductor_codex_models": self._codex_models,
+            "conductor_codex_configure": self._codex_configure,
             "conductor_config_reload": lambda _: self.gateway.configure(),
             "conductor_configure": lambda arguments: self.gateway.configure(arguments),
             "conductor_retry": lambda arguments: self.gateway.retry(**arguments),
@@ -237,7 +263,28 @@ class ConductorMcp:
             "conductor_reconcile": lambda a: self.gateway.reconcile(a["task_id"]),
             "conductor_approval_inbox": self._approval_inbox,
             "conductor_approval_decide": self._approval_decide,
+            "conductor_worker_inbox": self._worker_inbox,
+            "conductor_worker_claim": self._worker_claim,
+            "conductor_worker_complete": self._worker_complete,
         }
+
+    def _worker_inbox(self, arguments):
+        self.gateway._need_connect()
+        return worker_inbox(self.gateway, arguments["harness"], include_claimed=bool(arguments.get("include_claimed", False)))
+
+    def _worker_claim(self, arguments):
+        self.gateway._need_connect()
+        return worker_claim(self.gateway, arguments["harness"], arguments["attempt_id"])
+
+    def _worker_complete(self, arguments):
+        self.gateway._need_connect()
+        return worker_complete(
+            self.gateway,
+            arguments["harness"],
+            arguments["attempt_id"],
+            arguments["status"],
+            error=arguments.get("error", ""),
+        )
 
     def _approval_inbox(self, _arguments):
         self.gateway._need_connect()
@@ -266,7 +313,7 @@ class ConductorMcp:
                 "result": {
                     "protocolVersion": PROTOCOL,
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "conductor", "version": "0.2.0"},
+                    "serverInfo": {"name": "conductor", "version": __version__},
                 },
             }
         if method == "ping":
@@ -290,7 +337,7 @@ class ConductorMcp:
             return _tool_error(ConductorError("invalid_args", f"未知工具: {name}"))
         try:
             _check_arguments(name, arguments)
-            if self.gateway is None and name not in {"conductor_connect", "conductor_describe"}:
+            if self.gateway is None and name not in {"conductor_connect", "conductor_describe", "conductor_codex_models"}:
                 raise ConductorError("session_unbound", "先用 conductor_connect 绑定当前项目绝对路径和真实父聊天 session_id")
             payload = handler(arguments)
             return {
@@ -327,8 +374,8 @@ class ConductorMcp:
 
     def _describe(self, _arguments):
         if self.gateway is None:
-            return {"server": "conductor", "version": "0.2.0", "mode": "global", "connected": False,
-                    "brain": None, "next": "conductor_connect(project_path=当前项目绝对路径, session_id=当前真实父聊天 ID)；Cursor 传 host=cursor。省略 host 时为 codex。不要把 DSH 父会话 ID 当作父聊天 ID"}
+            return {"server": "conductor", "version": __version__, "mode": "global", "connected": False,
+                    "brain": None, "next": "conductor_connect(project_path=当前项目绝对路径, session_id=当前真实父聊天 ID)；Cursor 传 host=cursor，Antigravity 传 host=antigravity，省略 host 时为 codex。不要把 DSH 父会话 ID 当作父聊天 ID"}
         return self.gateway.describe()
 
     def _dsh_configure(self, arguments):
@@ -338,6 +385,32 @@ class ConductorMcp:
         result = self.gateway.configure(values)
         return {"project_path": str(self.gateway.context.project_path), **arguments,
                 "configuration": result["configuration"], "availability": self.gateway.registry.desktop.availability()}
+
+    def _codex_models(self, arguments):
+        cfg = self.gateway.config if self.gateway is not None else None
+        return discover_codex_models(
+            include_hidden=bool(arguments.get("include_hidden", False)),
+            fetch_remote=bool(arguments.get("fetch_remote", False)),
+            provider_filter=str(arguments.get("provider") or "").strip(),
+            config=cfg,
+        )
+
+    def _codex_configure(self, arguments):
+        mapping = {
+            "model": "codex_default_model",
+            "provider": "codex_default_provider",
+            "reasoning_effort": "codex_reasoning_effort",
+            "exec_mode": "codex_exec_mode",
+            "sandbox": "codex_sandbox",
+        }
+        values = {mapping[k]: arguments[k] for k in mapping if k in arguments}
+        result = self.gateway.configure(values)
+        return {
+            "project_path": str(self.gateway.context.project_path),
+            "codex_route": result["codex_route"],
+            "configuration": result["configuration"],
+            "availability": self.gateway.registry.codex.availability(),
+        }
 
     def _requirement_list(self, _arguments):
         return self.gateway.requirement_list()

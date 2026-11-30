@@ -19,7 +19,7 @@ import { Budget, Mailbox } from './mailbox.js';
 import { Executor } from './executor.js';
 import { ApprovalBridge } from './approval.js';
 import { McpManager } from './mcp.js';
-import { ControlClient, catalogSnapshot, sessionsSnapshot } from './control.js';
+import { ControlClient, SnapshotCadence, catalogSnapshot, sessionsSnapshot } from './control.js';
 import { Operations } from './operations.js';
 import { Diagnostics } from './diagnostics.js';
 import { ConductorDshService } from './service.js';
@@ -27,7 +27,7 @@ import { registerTools } from './tools.js';
 import { registerCommand } from './commands.js';
 import { registerApi } from './api.js';
 import { NativeSessionOperations } from './native-sessions.js';
-import { bridgeError, describeError, nowSec, readJson } from './util.js';
+import { bridgeError, contentRevision, describeError, nowSec, readJson } from './util.js';
 
 export { classifyFailure, nativeProgress } from './executor.js';
 
@@ -112,7 +112,8 @@ export async function apply(ctx, rawConfig) {
     });
     controls.set(binding.key, control);
     const nativeSessions = new NativeSessionOperations({ ctx, binding });
-    executions.set(binding.key, { binding, mailbox, control, executor, nativeSessions });
+    executions.set(binding.key, { binding, mailbox, control, executor, nativeSessions,
+      cadence: new SnapshotCadence() });
     // Reconcile before claiming anything new: a restart never re-dispatches.
     const reconciled = await executor.reconcile();
     if (reconciled.length) logger.warn(`conductor-dsh: reconciled ${reconciled.length} claimed attempt(s) in ${binding.root}`);
@@ -248,8 +249,53 @@ export async function apply(ctx, rawConfig) {
   const tick = setInterval(() => { void heartbeat(); }, 500);
   tick.unref?.();
   base.timers.push(tick);
+
+  /**
+   * Register (or re-register) one project's control-plane client. A service
+   * restart is detected by the client as a changed descriptor; the next tick
+   * calls this again, publishes both snapshots and keeps the same durable
+   * outbox. Registration never dispatches a native task.
+   */
+  async function registerControl(key, control, mailbox) {
+    if (!controlArmed || control.registration) return control.registration ?? false;
+    // A missing service is a stated fact, not a reason to probe it twice a
+    // second. Re-registration after a real restart remains within this bound.
+    if (control.registerBlockedUntil && Date.now() < control.registerBlockedUntil) return false;
+    control.registration = (async () => {
+      try {
+        await control.register({ capabilities: service.capabilities,
+          mode: config.mode,
+          owner: { pid: process.pid, process_started_at: identity.startedAt, lock_owner: mailbox.owner } });
+        control.registerBlockedUntil = 0;
+        executions.get(key)?.cadence?.reset();
+        const accepted = control.connection?.accepted_capabilities ?? [];
+        // Capabilities are only what the control plane actually negotiated —
+        // `control.v1` enters the list here, after registration succeeded.
+        const negotiated = buildCapabilities({
+          approvalArmed: approvals.armed, mcpArmed: config.mcp.enabled, controlArmed: true,
+        }).filter(capability => accepted.includes(capability));
+        if (negotiated.length) service.capabilities = negotiated;
+        health.set('control_plane', 'ok', { registered: true, accepted: control.connection.accepted_version,
+          accepted_capabilities: accepted });
+        startCommandLoop(key, control);
+        return true;
+      } catch (error) {
+        // A missing control plane is a *fact*: capabilities stay degraded, and
+        // the legacy mailbox + approval v1 channels remain the authority.
+        control.registerBlockedUntil = Date.now() + 2000;
+        health.set('control_plane', 'degraded', { reason: describeError(error),
+          legacy_channels: ['mailbox', 'approval v1'] });
+        return false;
+      } finally {
+        control.registration = null;
+      }
+    })();
+    return await control.registration;
+  }
+
   async function heartbeat() {
-    for (const [key, { executor, mailbox, control, nativeSessions }] of executions) {
+    for (const [key, execution] of executions) {
+      const { executor, mailbox, control, nativeSessions, cadence } = execution;
       executor.controlState = control?.state?.() ?? null;
       try {
         await nativeSessions.pump();
@@ -260,53 +306,53 @@ export async function apply(ctx, rawConfig) {
         logger.warn(`conductor-dsh heartbeat: ${describeError(error)}`);
         continue;
       }
-      if (control?.connection) {
-        try {
-          await control.publishSnapshot('sessions.snapshot', sessionsSnapshot(await snapshotSessions()));
-          await control.publishSnapshot('catalog.snapshot', catalogSnapshot(catalog));
-          await control.outbox.append({ type: 'plugin.heartbeat', payload: {
-            owner: mailbox.owner, active_attempts: [...executor.active.keys()],
-            pending_approvals: approvals.status().pending,
-            catalog_revision: catalog.view().catalog_revision,
-          } });
-          await control.flushEvents();
-        } catch (error) {
-          logger.debug?.(`conductor-dsh control ${key}: ${describeError(error)}`);
+      if (!controlArmed) continue;
+      if (!control.connection) {
+        await registerControl(key, control, mailbox);
+        executor.controlState = control.state();
+        if (!control.connection) continue;
+      }
+      const now = nowSec();
+      try {
+        const sessionsPayload = sessionsSnapshot(executor.sessionsSnapshot());
+        const staleAfter = control.connection.stale_after_seconds ?? 10;
+        if (cadence.sessionsDue({ revision: sessionsPayload.revision, now, staleAfter })) {
+          await control.publishSnapshot('sessions.snapshot', sessionsPayload);
+          cadence.markSessions({ revision: sessionsPayload.revision, now });
+        }
+        const catalogPayload = catalogSnapshot(catalog);
+        const signature = contentRevision(catalogPayload);
+        if (cadence.catalogDue({ revision: catalogPayload.catalog_revision, signature, now })) {
+          await control.publishSnapshot('catalog.snapshot', catalogPayload);
+          cadence.markCatalog({ revision: catalogPayload.catalog_revision, signature, now });
+        }
+        await control.outbox.append({ type: 'plugin.heartbeat', payload: {
+          owner: mailbox.owner, active_attempts: [...executor.active.keys()],
+          pending_approvals: approvals.status().pending,
+          catalog_revision: catalog.view().catalog_revision,
+        } });
+        await control.flushEvents();
+      } catch (error) {
+        logger.debug?.(`conductor-dsh control ${key}: ${describeError(error)}`);
+        if (!control.connection) {
+          cadence.reset();
+          executor.controlState = control.state();
         }
       }
     }
   }
   await heartbeat();
 
-  // --- 9. control-plane registration (optional, honest) --------------------
-  if (controlArmed) {
-    for (const [key, { control, mailbox }] of executions) {
-      try {
-        await control.register({ capabilities: service.capabilities,
-          mode: config.mode,
-          owner: { pid: process.pid, process_started_at: identity.startedAt, lock_owner: mailbox.owner } });
-        const accepted = control.connection?.accepted_capabilities ?? [];
-        // Capabilities are only what the control plane actually negotiated —
-        // `control.v1` enters the list here, after registration succeeded.
-        const negotiated = buildCapabilities({
-          approvalArmed: approvals.armed, mcpArmed: config.mcp.enabled, controlArmed: true,
-        }).filter(capability => accepted.includes(capability));
-        service.capabilities = negotiated.length ? negotiated : capabilities;
-        health.set('control_plane', 'ok', { registered: true, accepted: control.connection.accepted_version,
-          accepted_capabilities: accepted });
-        void commandLoop(key, control);
-      } catch (error) {
-        // A missing control plane is a *fact*: capabilities stay degraded, and
-        // the legacy mailbox + approval v1 channels remain the authority.
-        health.set('control_plane', 'degraded', { reason: describeError(error), legacy_channels: ['mailbox', 'approval v1'] });
-      }
-    }
-  }
+  // --- 9. command loop ------------------------------------------------------
   async function commandLoop(key, control) {
     const controller = new AbortController();
     base.handlers.push(() => controller.abort());
     while (controller.signal.aborted === false) {
       try {
+        if (!control.connection) {
+          await new Promise(resolve => setTimeout(resolve, 500).unref?.());
+          continue;
+        }
         await control.pollCommands({
           waitSeconds: 20,
           signal: controller.signal,
@@ -329,28 +375,11 @@ export async function apply(ctx, rawConfig) {
       }
     }
   }
-
-  async function snapshotSessions() {
-    const list = [];
-    for (const agent of ctx.agents.list()) {
-      const cwd = agent.session?.header?.cwd ?? null;
-      const binding = [...projects.bindings.values()].find(item => item.root === cwd);
-      const execution = binding ? executions.get(binding.key) : undefined;
-      const activeAttempts = execution ? [...execution.executor.active.keys()] : [];
-      const pending = approvals.pendingOf(agent.id);
-      list.push({
-        session_id: agent.id,
-        native_parent_session_id: null,
-        project_path: cwd,
-        cwd,
-        role: binding ? (binding.bound.dsh_parent_session === agent.id ? 'execution_parent' : 'other') : 'other',
-        state: pending.ids.length ? 'awaiting_approval' : agent.status === 'running' ? 'working' : agent.status === 'idle' ? 'idle' : 'unknown',
-        bindable: Boolean(binding),
-        blocked_reason: binding ? null : 'not an initialized Conductor project',
-        active_attempt_ids: activeAttempts,
-      });
-    }
-    return list;
+  const commandLoops = new Set();
+  function startCommandLoop(key, control) {
+    if (commandLoops.has(control)) return;
+    commandLoops.add(control);
+    void commandLoop(key, control);
   }
 
   // --- 10. controller MCP connection (only when configured) ----------------

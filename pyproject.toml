@@ -1,6 +1,6 @@
 [project]
 name = "agent-bridge"
-version = "0.2.0"
+version = "0.2.1"
 description = "Conductor: cross-harness task DAG, dispatch, and acceptance ledger on top of Herdr."
 readme = "docs/ARCHITECTURE.md"
 requires-python = ">=3.11"
@@ -30,3 +30,8 @@ include = ["conductor*"]
 
 [tool.setuptools.package-data]
 conductor = ["schemas/*.json", "web/*.html", "validation/*.ps1"]
+
+[tool.setuptools.data-files]
+"share/conductor/conductor-dsh" = ["plugins/conductor-dsh/package.json", "plugins/conductor-dsh/README.md", "plugins/conductor-dsh/client.js", "plugins/conductor-dsh/approval-client.mjs", "plugins/conductor-dsh/cordis.patch.yml", "plugins/conductor-dsh/icon.svg", "plugins/conductor-dsh/manifest.json", "plugins/conductor-dsh/installation-manifest.example.json"]
+"share/conductor/conductor-dsh/src" = ["plugins/conductor-dsh/src/*.js"]
+"share/conductor/conductor-dsh/locale" = ["plugins/conductor-dsh/locale/*.json"]

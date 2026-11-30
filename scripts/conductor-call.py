@@ -48,7 +48,7 @@ def main():
                 raise RuntimeError("MCP连接中断；操作不自动重放")
             return result
         try:
-            request("initialize", {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "conductor-terminal", "version": "0.2.0"}})
+            request("initialize", {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "conductor-terminal", "version": "0.2.1"}})
             bound = request("tools/call", {"name": "conductor_connect", "arguments": {"project_path": str(Path(args.project).resolve()), "session_id": session, "owner": session}})["result"]
             if bound.get("isError"): raise RuntimeError(bound["content"][0]["text"])
             result = request("tools/call", {"name": args.tool, "arguments": arguments})["result"]

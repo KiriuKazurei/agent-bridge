@@ -9,12 +9,15 @@
     "additionalProperties": false,
     "required": ["kind"],
     "properties": {
-      "kind": {"enum": ["command", "log", "diff", "note"]},
+      "kind": {"enum": ["command", "log", "diff", "note", "artifact"]},
       "command": {"type": "string"},
       "exit_code": {"type": "integer"},
       "path": {"type": "string"},
       "note": {"type": "string"},
-      "execute": {"type": "boolean"}
+      "execute": {"type": "boolean"},
+      "sha256": {"type": "string"},
+      "mime_type": {"type": "string"},
+      "size_bytes": {"type": "integer", "minimum": 0}
     }
   }
 }

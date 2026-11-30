@@ -61,6 +61,95 @@
     "delivery_path": {
       "type": "string",
       "minLength": 1
+    },
+    "task_type": {
+      "enum": [
+        "code",
+        "media",
+        "hybrid"
+      ]
+    },
+    "media_output_dir": {
+      "type": "string",
+      "minLength": 1
+    },
+    "inputs": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "kind",
+          "path"
+        ],
+        "properties": {
+          "kind": {
+            "enum": [
+              "image",
+              "video",
+              "audio",
+              "file"
+            ]
+          },
+          "path": {
+            "type": "string",
+            "minLength": 1
+          },
+          "mime_type": {
+            "type": "string"
+          },
+          "sha256": {
+            "type": "string"
+          },
+          "size_bytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "description": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "media_spec": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "output_kinds": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "image",
+              "video",
+              "audio"
+            ]
+          }
+        },
+        "output_dir": {
+          "type": "string"
+        },
+        "format": {
+          "type": "string"
+        },
+        "aspect_ratio": {
+          "type": "string"
+        },
+        "resolution": {
+          "type": "string"
+        },
+        "duration_seconds": {
+          "type": "number",
+          "minimum": 0
+        },
+        "count": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 32
+        },
+        "style_notes": {
+          "type": "string"
+        }
+      }
     }
   }
 }

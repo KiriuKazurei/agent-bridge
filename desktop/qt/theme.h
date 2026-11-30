@@ -42,19 +42,32 @@ inline void apply(QApplication &app) {
     palette.setColor(QPalette::ToolTipBase, QColor(selected)); palette.setColor(QPalette::ToolTipText, QColor(text));
     palette.setColor(QPalette::Link, QColor(primary)); app.setPalette(palette);
     QString css = R"(
-      QWidget { color:$text; font-family:"Microsoft YaHei UI"; font-size:14px; }
+      QWidget { color:$text; font-family:"Segoe UI Variable","Microsoft YaHei UI"; font-size:14px; }
       QMainWindow, QDialog, QWidget#root { background:$canvas; }
       QLabel { background:transparent; border:0; }
-      QWidget#rail { background:$surface; border:1px solid #303030; border-radius:16px; }
-      QLabel#brand { font-size:15px; font-weight:600; padding:8px 2px; }
+      QWidget#rail { background:$surface; border:1px solid #2e2e2e; border-radius:16px; }
+      QLabel#brand { font-size:15px; font-weight:600; letter-spacing:1px; padding:8px 2px 2px; }
       QLabel#title { font-size:22px; font-weight:600; }
-      QLabel#pageTitle { font-size:13px; color:$secondary; }
+      QLabel#pageTitle { font-size:13px; color:$secondary; font-weight:600; }
       QLabel#taskHeading { font-size:20px; font-weight:600; }
       QLabel#timelineHeading { font-size:16px; font-weight:600; }
       QWidget#timelineHost { background:$canvas; }
       QWidget#timelineEvent { background:transparent; border-bottom:1px solid #262626; }
       QTextBrowser#taskSummary { background:transparent; border:0; padding:0; }
-      QFrame#transferPanel { background:$surface; border:0; border-radius:10px; }
+      QFrame#transferPanel, QFrame#surfaceCard { background:$surface; border:1px solid #2c2c2c; border-radius:10px; }
+      QFrame#onboardingCard { background:$surface; border:1px solid #303c4d; border-radius:12px; }
+      QFrame#bannerWarning { background:#2b2116; border:1px solid #594214; border-radius:8px; }
+      QFrame#toastBanner { background:#23272e; border:1px solid #424242; border-radius:10px; }
+      QFrame#toastBanner[tone="success"] { border-color:#3b6b28; }
+      QFrame#toastBanner[tone="warning"] { border-color:#7c5e1a; }
+      QFrame#toastBanner[tone="danger"] { border-color:#7a2e2e; }
+      QFrame#toastBanner[tone="info"] { border-color:#26548c; }
+      QToolButton#projectSwitcher { background:$surface; border:1px solid #303030; border-radius:8px; padding:5px 10px; text-align:left; }
+      QToolButton#projectSwitcher:hover { background:#262626; border-color:#595959; }
+      QLabel#diagBadge { font-size:11px; font-weight:600; padding:2px 8px; border-radius:9px; background:#2a2a2a; color:$secondary; }
+      QLabel#diagBadge[status="ok"] { color:$success; background:#1c2d17; }
+      QLabel#diagBadge[status="warn"] { color:$warning; background:#302814; }
+      QLabel#diagBadge[status="error"] { color:$danger; background:#331c1c; }
       QLabel#transferNotice { color:$warning; padding:10px; background:#242019; border-radius:6px; }
       QLabel#muted, QLabel#summary { color:$secondary; }
       QToolButton#harnessTile { background:transparent; border:1px solid transparent; border-radius:8px; padding:0; }
@@ -63,9 +76,9 @@ inline void apply(QApplication &app) {
       QToolButton#harnessTile:focus { border-color:$selectionBorder; }
       QLabel#summary { padding:4px 0 8px; }
       QListWidget#navigation { background:transparent; border:0; outline:0; margin-top:20px; }
-      QListWidget#navigation::item { border:1px solid transparent; border-radius:8px; padding:0 10px; margin:3px 0; }
+      QListWidget#navigation::item { border:1px solid transparent; border-left:3px solid transparent; border-radius:8px; padding:0 10px; margin:3px 0; }
       QListWidget#navigation::item:hover { background:#262626; }
-      QListWidget#navigation::item:selected { background:$selected; color:$text; }
+      QListWidget#navigation::item:selected { background:$selected; color:$text; border-left:3px solid $primary; font-weight:600; }
       QListWidget#navigation::item:focus { border-color:$selectionBorder; }
       QTreeWidget, QPlainTextEdit, QTextBrowser, QLineEdit { background:$surface; border:1px solid $border; border-radius:6px; selection-background-color:$selected; }
       QTreeWidget::item { padding:8px 4px; }
@@ -97,17 +110,24 @@ inline void apply(QApplication &app) {
       QFrame#workPane { background:$surface; border:0; border-radius:10px; }
       QLabel#paneTitle { color:$secondary; font-size:13px; font-weight:600; padding:2px 0 6px; }
       QScrollArea, QScrollArea > QWidget > QWidget { background:$canvas; border:0; }
-      QPushButton#taskCard { background:$elevated; border:1px solid #383838; border-radius:10px; padding:0; text-align:left; }
-      QPushButton#taskCard:hover { background:#262626; border-color:#767676; }
-      QPushButton#taskCard:checked { background:#292929; border:1px solid $selectionBorder; }
+      QPushButton#taskCard { background:$elevated; border:1px solid #333333; border-left:3px solid #595959; border-radius:10px; padding:0; text-align:left; }
+      QPushButton#taskCard[tone="success"] { border-left-color:$success; }
+      QPushButton#taskCard[tone="info"] { border-left-color:$primary; }
+      QPushButton#taskCard[tone="warning"] { border-left-color:$warning; }
+      QPushButton#taskCard[tone="danger"] { border-left-color:$danger; }
+      QPushButton#taskCard:hover { background:#262626; border-color:#686868; }
+      QPushButton#taskCard:checked { background:#252c36; border:1px solid $primary; border-left:3px solid $primary; }
       QPushButton#taskCard:focus { border:1px solid $primary; }
       QPushButton#taskCard QLabel { background:transparent; border:0; padding:0; }
-      QLabel#cardTitle { font-size:15px; font-weight:600; }
-      QLabel#statusBadge { font-size:12px; font-weight:400; }
-      QLabel#statusBadge[tone="success"] { color:$success; }
-      QLabel#statusBadge[tone="warning"], QLabel#attentionText { color:$warning; }
-      QLabel#statusBadge[tone="danger"] { color:$danger; }
-      QLabel#statusBadge[tone="info"] { color:$primary; }
+      QLabel#cardTitle { font-size:14px; font-weight:600; color:$text; }
+      QLabel#statusBadge { font-size:11px; font-weight:600; padding:2px 7px; border-radius:9px; background:#2a2a2a; color:$secondary; }
+      QLabel#statusBadge[tone="success"] { color:$success; background:#1c2d17; }
+      QLabel#statusBadge[tone="warning"], QLabel#attentionText { color:$warning; background:#302814; }
+      QLabel#statusBadge[tone="danger"] { color:$danger; background:#331c1c; }
+      QLabel#statusBadge[tone="info"] { color:$primary; background:#17273b; }
+      QLabel#typeBadge { font-size:11px; font-weight:500; padding:2px 6px; border-radius:8px; background:#262626; color:#bfbfbf; }
+      QLabel#typeBadge[kind="media"] { color:#d3adf7; background:#261a36; }
+      QLabel#typeBadge[kind="hybrid"] { color:#87e8de; background:#142b2b; }
       QPushButton#taskCard QLabel#phaseStep { font-size:12px; color:$secondary; background:transparent; border:0; border-top:2px solid #383838; padding:4px 0 0; }
       QPushButton#taskCard QLabel#phaseStep[phase="done"] { color:#bfbfbf; border-top-color:#8c8c8c; }
       QPushButton#taskCard QLabel#phaseStep[phase="current"] { color:$text; border-top-color:#d9d9d9; }

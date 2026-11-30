@@ -196,5 +196,37 @@ void MigrationView::pollImport() {
     });
 }
 void MigrationView::runSmoke(const QString &source, std::function<void(QJsonObject)> done) {
-    setSource(source); smokeChecks = {{"export_disabled_before_preview", !generate->isEnabled()}}; smokeDone = std::move(done); inspect->click();
+    setSource(source); smokeChecks = {{"export_disabled_before_preview", !generate->isEnabled()}};
+    struct Entry { QString label; QVariant data, tooltip; };
+    QList<Entry> saved;
+    const int selected = nativeSources->currentIndex();
+    for (int i = 0; i < nativeSources->count(); ++i)
+        saved.append({nativeSources->itemText(i), nativeSources->itemData(i), nativeSources->itemData(i, Qt::ToolTipRole)});
+    {
+        QSignalBlocker blocker(nativeSources); nativeSources->clear();
+        for (int i = 0; i < 250; ++i) nativeSources->addItem(QString("Codex · %1 · ").arg(i) + QString(400, QChar(0x4f1a)), i);
+        nativeSources->setCurrentIndex(249);
+    }
+    nativeSources->showPopup(); QCoreApplication::processEvents();
+    auto *popup = nativeSources->view()->window();
+    const QRect bounds = popup->frameGeometry();
+    smokeChecks.insert("session_popup_bounded", bounds.width() <= nativeSources->width() + 4 && bounds.height() <= 360);
+    const QPoint fieldTop = nativeSources->mapToGlobal(QPoint()), fieldBottom = nativeSources->mapToGlobal(QPoint(0, nativeSources->height()));
+    smokeChecks.insert("session_popup_anchored", nativeSources->screen()->availableGeometry().contains(bounds)
+        && (qAbs(bounds.top() - fieldBottom.y()) <= 2 || qAbs(bounds.bottom() + 1 - fieldTop.y()) <= 2));
+    smokeChecks.insert("session_popup_scrolls", nativeSources->view()->verticalScrollBar()->maximum() > 0);
+    window()->grab().save(qApp->property("smokeOutput").toString() + "/session-picker-page.png");
+    popup->grab().save(qApp->property("smokeOutput").toString() + "/session-picker-popup.png");
+    QKeyEvent escape(QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier); QApplication::sendEvent(nativeSources->view(), &escape);
+    smokeChecks.insert("session_popup_escape_closes", !popup->isVisible());
+    nativeSources->showPopup();
+    QKeyEvent home(QEvent::KeyPress, Qt::Key_Home, Qt::NoModifier), enter(QEvent::KeyPress, Qt::Key_Return, Qt::NoModifier);
+    QApplication::sendEvent(nativeSources->view(), &home); QApplication::sendEvent(nativeSources->view(), &enter);
+    smokeChecks.insert("session_popup_keyboard_selects", nativeSources->currentIndex() == 0 && !popup->isVisible());
+    {
+        QSignalBlocker blocker(nativeSources); nativeSources->clear();
+        for (const auto &entry : saved) { nativeSources->addItem(entry.label, entry.data); nativeSources->setItemData(nativeSources->count() - 1, entry.tooltip, Qt::ToolTipRole); }
+        nativeSources->setCurrentIndex(selected);
+    }
+    smokeDone = std::move(done); inspect->click();
 }

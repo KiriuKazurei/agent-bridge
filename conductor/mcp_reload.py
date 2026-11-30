@@ -26,10 +26,15 @@ _VALUE = re.compile(rf'(?m)^{RELOAD_ENV}[ \t]*=[ \t]*(?:"[^"\r\n]*"|\'[^\'\r\n]*
 _MAX_CONFIG = 1_048_576
 
 
-def host_homes() -> tuple[Path, Path]:
+def antigravity_config_home() -> Path:
+    return Path(os.environ.get("ANTIGRAVITY_CONFIG_HOME", Path.home() / ".gemini" / "config"))
+
+
+def host_homes() -> tuple[Path, Path, Path]:
     return (
         Path(os.environ.get("CURSOR_HOME", Path.home() / ".cursor")),
         Path(os.environ.get("CODEX_HOME", Path.home() / ".codex")),
+        antigravity_config_home(),
     )
 
 
@@ -56,18 +61,18 @@ def _atomic_write(path: Path, text: str) -> None:
         Path(temporary).unlink(missing_ok=True)
 
 
-def _prepare_cursor_mcp(path: Path, generation: str, changes: list) -> dict:
+def _prepare_json_mcp(path: Path, label: str, generation: str, changes: list) -> dict:
     if not path.exists():
         return {"updated": False, "reason": "missing"}
     original = _read_config(path)
     try:
         data = json.loads(original.decode("utf-8-sig") or "{}")
     except json.JSONDecodeError as exc:
-        raise ConductorError("mcp_reload_failed", "Cursor mcp.json 无法解析，未改写") from exc
+        raise ConductorError("mcp_reload_failed", f"{label} {path.name} 无法解析，未改写") from exc
     except ConductorError:
         raise
     if not isinstance(data, dict):
-        raise ConductorError("mcp_reload_failed", "Cursor mcp.json 顶层必须是对象，未改写")
+        raise ConductorError("mcp_reload_failed", f"{label} {path.name} 顶层必须是对象，未改写")
     servers = data.get("mcpServers")
     entry = servers.get("conductor") if isinstance(servers, dict) else None
     if not isinstance(entry, dict):
@@ -81,6 +86,14 @@ def _prepare_cursor_mcp(path: Path, generation: str, changes: list) -> dict:
     entry["env"] = env
     changes.append((path, original, json.dumps(data, ensure_ascii=False, indent=2) + "\n"))
     return {"updated": True}
+
+
+def _prepare_cursor_mcp(path: Path, generation: str, changes: list) -> dict:
+    return _prepare_json_mcp(path, "Cursor", generation, changes)
+
+
+def _prepare_antigravity_mcp(path: Path, generation: str, changes: list) -> dict:
+    return _prepare_json_mcp(path, "Antigravity", generation, changes)
 
 
 def _insert_codex_env(text: str, generation: str) -> str:
@@ -139,7 +152,13 @@ def _prepare_codex_mcp(path: Path, generation: str, changes: list) -> dict:
     return {"updated": True}
 
 
-def reload_registered_mcp(project, request_id: str, cursor_home: Path, codex_home: Path) -> dict:
+def reload_registered_mcp(
+    project,
+    request_id: str,
+    cursor_home: Path,
+    codex_home: Path,
+    antigravity_home: Path | None = None,
+) -> dict:
     """Restart signal plus a new host generation. Same request_id does not bump twice."""
     check_request_id(request_id)
     ledger = Ledger(project)
@@ -148,6 +167,11 @@ def reload_registered_mcp(project, request_id: str, cursor_home: Path, codex_hom
         changes, committed = [], []
         cursor = _prepare_cursor_mcp(Path(cursor_home) / "mcp.json", generation, changes)
         codex = _prepare_codex_mcp(Path(codex_home) / "config.toml", generation, changes)
+        antigravity = (
+            _prepare_antigravity_mcp(Path(antigravity_home) / "mcp_config.json", generation, changes)
+            if antigravity_home is not None
+            else {"updated": False, "reason": "skipped"}
+        )
         try:
             for path, original, updated in changes:
                 if path.read_bytes() != original:
@@ -166,12 +190,17 @@ def reload_registered_mcp(project, request_id: str, cursor_home: Path, codex_hom
             detail = "；未能恢复：" + ", ".join(unrestored) if unrestored else "；已恢复本次配置改动"
             raise ConductorError("mcp_reload_failed", "MCP 配置更新失败：" + str(exc) + detail) from exc
         restart = request_project_restart(project, request_id)
+        mcp_payload = {"generation": generation, "cursor": cursor, "codex": codex}
+        if antigravity_home is not None:
+            mcp_payload["antigravity"] = antigravity
         receipt = {"request_id": request_id, "restart": {"generation": restart["generation"]},
-            "mcp": {"generation": generation, "cursor": cursor, "codex": codex}, "created_at": utcnow()}
+            "mcp": mcp_payload, "created_at": utcnow()}
         _atomic_write(ledger.root / "mcp-reload.json", json.dumps(receipt, ensure_ascii=False) + "\n")
         return receipt
+    idempotency_payload = {"cursor_home": str(cursor_home), "codex_home": str(codex_home)}
+    if antigravity_home is not None:
+        idempotency_payload["antigravity_home"] = str(antigravity_home)
     try:
-        return IdempotencyStore(ledger, "mcp-reload").run("reload", request_id,
-            {"cursor_home": str(cursor_home), "codex_home": str(codex_home)}, reload)
+        return IdempotencyStore(ledger, "mcp-reload").run("reload", request_id, idempotency_payload, reload)
     finally:
         ledger.close()

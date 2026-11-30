@@ -1,0 +1,54 @@
+{
+  "name": "@local/dsh-session-browser",
+  "version": "1.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Browse every DSH session grouped by workspace and select one; bind a bridge session and dispatch tasks to it. A left-sidebar entry opens the session browser panel, and a token-guarded route lets a local Conductor Bridge connect directly.",
+  "license": "MIT",
+  "exports": {
+    ".": {
+      "default": "./index.js"
+    },
+    "./client": {
+      "default": "./client.js"
+    },
+    "./icon": "./icon.svg",
+    "./locale/*.json": "./locale/*.json",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "bridge.js",
+    "sessions.js",
+    "binding.js",
+    "dispatch.js",
+    "presence.js",
+    "approvals.js",
+    "util.js",
+    "client.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "README.md"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-ui-sidebar",
+        "@deepseek-ai/dsh-client-ui-workspace",
+        "@deepseek-ai/dsh-client-ui-session",
+        "@deepseek-ai/dsh-client-ui-renderer"
+      ]
+    }
+  },
+  "engines": {
+    "node": ">=22.19.0",
+    "dsh": ">=0.2.1-rc.2 <0.2.2"
+  }
+}

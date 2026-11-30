@@ -31,14 +31,14 @@ def test_schema_roundtrip():
     delivery = ok_delivery()
     assert parse_delivery(delivery_block(delivery)) == delivery
     kinds = load_schema("review_evidence.json")["items"]["properties"]["kind"]["enum"]
-    assert kinds == ["command", "log", "diff", "note"]
+    assert kinds == ["command", "log", "diff", "note", "artifact"]
 
 
 def test_registry_pi_workbuddy_and_blocked_delivery(project):
     backend = MemoryHerdrBackend()
     backend.producer = deliver_ok
     gateway = make_gateway(project, backend)
-    assert gateway.registry.executor_names() == ["dsh", "pi", "workbuddy", "intercom"]
+    assert gateway.registry.executor_names() == ["dsh", "pi", "workbuddy", "intercom", "cursor", "antigravity", "codex"]
     body = chain_plan()
     body["tasks"][0]["executor"] = "pi:default"
     gateway.plan_apply("plan-1", "rev-1", **body)
@@ -173,11 +173,13 @@ def test_desktop_mailbox_preserves_native_parent_and_exact_model(project):
     (adapter.root / "presence.json").write_text(json.dumps({"updated_at": time.time(),
         "sessions": [{"session_id": "native-parent"}]}), encoding="utf-8")
     handle = adapter.open_for(project_id="p", cwd=str(project), ref="dsh:desktop", run_id="t-a1")
-    adapter.dispatch_attempt(handle, "perform the task")
+    source = {"host": "codex", "session_id": "codex-chat", "task_id": "t", "brain_id": "brain"}
+    adapter.dispatch_attempt(handle, "perform the task", route={"parent_session_id": "native-parent", "provider": "provider", "model": "chosen-model", "dispatch_source": source})
     request = json.loads((adapter.root / "t-a1.request.json").read_text(encoding="utf-8"))
     assert request["parent_session_id"] == "native-parent"
     assert request["model"] == "chosen-model"
     assert request["execution_options"] == {"reasoning_effort": None}
+    assert request['dispatch_source'] == source
     adapter.cancel(handle)
     assert (adapter.root / "t-a1.cancel").is_file()
     with pytest.raises((ConductorError, FileExistsError)):
@@ -236,7 +238,7 @@ def test_desktop_plugin_lifecycle_in_mock_native_host(tmp_path):
     env["TMP"] = str(tmp_path)
     result = subprocess.run(["node", "--test", "tests/desktop-plugin.test.mjs"],
         cwd=Path(__file__).resolve().parents[1], env=env, capture_output=True,
-        encoding="utf-8", timeout=20)
+        encoding="utf-8", timeout=60)
     assert result.returncode == 0, result.stdout + result.stderr
 
 

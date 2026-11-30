@@ -22,6 +22,10 @@ DSH 侧 Conductor 集成插件。安装一个包、配置一份文档，即可�
 | 可执行文件路径注入 | `mcp.command` 只接受 `runtime.installation_ref` 清单里的 entrypoint 键名，绝对路径直接 `invalid_args` |
 | 激活顺序导致的依赖缺失 | 必需服务走 `inject`，可选服务（connection 等）走 `ctx.inject([...], …)` 延迟装配 |
 | 目录变更风暴 | 事件驱动刷新统一走 `catalog.scheduleRefresh` 去抖 |
+| 响应丢失后把已投递事件当成新事件 | outbox 先持久化 `sent`，重试用同 seq/event_id；只有新激活才重置命名空间 |
+| 旧服务端口/令牌继续被调用 | 发现文件 instance/base_url/token 变化即清连接并要求重新注册，注册后续同一 outbox |
+| 空闲会话或同 revision 目录快照过期 | `SnapshotCadence` 按协商 stale 窗口与 payload 签名续发，服务重启后强制重发 |
+| 回执词表在两端口径间漂移 | 插件发送前 `receiptStatus` 映射；服务端在幂等摘要前兼容旧词，响应只写规范词 |
 
 ## 1. 三种生命周期严格分开
 
@@ -64,6 +68,11 @@ DSH 侧 Conductor 集成插件。安装一个包、配置一份文档，即可�
   人类命令 `/conductor …`；Web 面板（侧栏 “Conductor”）。三者调用**同一**服务实现。
 - **控制面客户端**：按规格实现 `register / snapshots / events.batch / commands / operations`，
   含持久 outbox、连续 `ack_seq`、缺口重传、信封与错误码映射、仅 loopback、拒绝重定向。
+  outbox 按激活持有独立序号：同激活串行落盘、失败回滚，新激活保留未确认事件并从 1 重编号；
+  receipt 类事件永不合并，只有确定未投递的事件才允许压缩重编号，响应丢失时用同 seq/event_id
+  重试。快照按协商 stale 窗口续发、目录按 payload 签名与 30 秒上限续发；发现文件换成新
+  instance/base_url/token 时清空连接并要求重新注册，注册后续用同一 outbox。回执发送前把
+  操作账本词映射为服务端词表（`accepted→received`、`blocked→failed`）。
   服务端不存在时如实报 `control_unavailable`，legacy mailbox 与审批 v1 继续工作。
 
 ## 3. 配置
@@ -128,9 +137,16 @@ runtime:
 | legacy 配置迁移 | profile 旧块（`project`/`maxActive`/`autoDiscover`）→ `config=legacy-migrated` |
 | 安全默认 | 还原后 `mcp.enabled=false`：不启动额外进程、不挂主控 MCP，`mcp.lifecycle.v1` 能力自动撤销 |
 
+2026-11-07 增加控制面跨语言合同验收：真实 `conductor/bridge_control.py` 服务端 + 真实
+`src/control.js` 子进程，覆盖注册、快照、事件、命令/回执、控制面换端口/令牌后的重发现注册与
+旧回执词表归一；`tests/test_bridge_control.py` 29 passed，全量 pytest 254 passed、2 skipped。
+详见 [TESTING.md](../../docs/TESTING.md)。这不是已安装插件在真实 DSH Host 上的重载验收。
+
 **未实机验收**（依赖本仓库当前不存在的服务端或真实联调）：
 
-- `/api/bridge/v1/*` 全链路（Conductor 控制面服务端尚未实现，插件如实报 `control_unavailable`）；
+- **已安装**的 `conductor-dsh` 在真实 DSH Host 上的全链路（当前 profile 启用的是
+  `session-browser`，未安装/重载本插件）；服务端与客户端源码的双进程合同已通过，不能据此
+  声明模型派发、真实命令回执或任务完成；
 - 审批**桥接**闭环（asked → 提交核心 → 人工决定 → allowed-once → 原生执行 → decided → ack），当前只有 `native-ui` 观察链验证；
 - 真实任务派发/取消/崩溃对账、429 冷却、交付与主控 accept 四门禁；
 - Web 面板目视渲染（本会话无浏览器控制，仅验证了注册与资源）。

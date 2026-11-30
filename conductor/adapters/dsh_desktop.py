@@ -82,6 +82,7 @@ class DshDesktopAdapter:
                    "parent_session_id": selected["parent_session_id"], "provider": selected["provider"],
                    "model": selected["model"]}
         request["execution_options"] = {"reasoning_effort": selected["reasoning_effort"]}
+        request['dispatch_source'] = (route or {}).get('dispatch_source')
         target = self.root / (handle.name + ".request.json")
         # Exclusive creation and atomic publication: a crash can never create a second request.
         temp = target.with_suffix(".new")

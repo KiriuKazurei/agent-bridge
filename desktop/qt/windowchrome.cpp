@@ -11,7 +11,7 @@
 #endif
 
 CaptionButton::CaptionButton(Action value, QWidget *parent) : QAbstractButton(parent), action(value) {
-    setFixedSize(44, 32); setFocusPolicy(Qt::StrongFocus); setAttribute(Qt::WA_Hover);
+    setFixedSize(44, 35); setFocusPolicy(Qt::StrongFocus); setAttribute(Qt::WA_Hover);
     const QString name = action == Minimize ? "最小化" : action == Maximize ? "最大化" : "关闭";
     setAccessibleName(name); setToolTip(name);
 }
@@ -44,7 +44,7 @@ QWidget *ChromeWindow::createCaptionBar(QLabel *heading) {
     captionBar = new QWidget(this); captionBar->setObjectName("captionBar");
     auto *layout = new QHBoxLayout(captionBar); layout->setContentsMargins(0, 0, 0, 0); layout->setSpacing(0);
     layout->addWidget(heading, 1); layout->addSpacing(3 * minimizeButton->width());
-    captionBar->setMinimumHeight(32);
+    captionBar->setFixedHeight(35);
     captionControls = new QWidget(this); auto *controls = new QHBoxLayout(captionControls);
     controls->setContentsMargins(0, 0, 0, 0); controls->setSpacing(0);
     controls->addWidget(minimizeButton); controls->addWidget(maximizeButton); controls->addWidget(closeButton);
@@ -57,7 +57,7 @@ bool ChromeWindow::isDragPoint(const QPoint &point) const {
     for (QWidget *child = childAt(point); child && child != this; child = child->parentWidget())
         if (qobject_cast<QAbstractButton *>(child)) return false;
     for (auto *widget : dragWidgets) if (widget->isVisible() && widget->rect().contains(widget->mapFrom(this, point))) return true;
-    return point.y() < 12;
+    return point.y() < 15;
 }
 void ChromeWindow::toggleMaximized() {
     if (isMaximized()) {
@@ -161,6 +161,7 @@ void ChromeWindow::inspectChrome(std::function<void(QJsonObject)> done) {
     checks->insert("caption_focus_has_no_ring", noRing);
     checks->insert("caption_pressed_feedback_consistent", samePressedFeedback);
     checks->insert("frameless", windowFlags().testFlag(Qt::FramelessWindowHint));
+    checks->insert("caption_height_35", captionBar && captionBar->height() == 35 && minimizeButton->height() == 35);
     checks->insert("header_at_top", captionBar && captionBar->mapTo(this, QPoint()).y() <= 20);
     const QRect original = geometry();
     auto rectJson = [](const QRect &rect) { return QJsonArray{rect.x(), rect.y(), rect.width(), rect.height()}; };
@@ -182,6 +183,8 @@ void ChromeWindow::inspectChrome(std::function<void(QJsonObject)> done) {
     const POINT drag = nativePoint(captionBar, QPoint(captionBar->width() / 2, captionBar->height() / 2));
     const POINT button = nativePoint(maximizeButton, maximizeButton->rect().center());
     checks->insert("native_drag_region", hit(drag.x, drag.y) == HTCAPTION);
+    const POINT extraDrag = nativePoint(this, QPoint(8, 14));
+    checks->insert("top_drag_strip_increased_3px", hit(extraDrag.x, extraDrag.y) == HTCAPTION);
     checks->insert("buttons_excluded_from_drag", hit(button.x, button.y) == HTCLIENT);
 #endif
     maximizeButton->click();

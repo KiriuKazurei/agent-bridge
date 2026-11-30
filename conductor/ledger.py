@@ -219,6 +219,17 @@ class Ledger:
             if column not in {row[1] for row in self._conn.execute("PRAGMA table_info(tasks)")}:
                 # Existing tasks receive no additional execution authorization.
                 self._conn.execute(f"ALTER TABLE tasks ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0")
+        task_columns = {row[1] for row in self._conn.execute("PRAGMA table_info(tasks)")}
+        for column, ddl in (
+            ("task_type", "TEXT NOT NULL DEFAULT 'code'"),
+            ("inputs_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("media_spec_json", "TEXT NOT NULL DEFAULT '{}'"),
+        ):
+            if column not in task_columns:
+                self._conn.execute(f"ALTER TABLE tasks ADD COLUMN {column} {ddl}")
+        delivery_columns = {row[1] for row in self._conn.execute("PRAGMA table_info(deliveries)")}
+        if "artifacts_json" not in delivery_columns:
+            self._conn.execute("ALTER TABLE deliveries ADD COLUMN artifacts_json TEXT NOT NULL DEFAULT '[]'")
         now = utcnow()
         from conductor.context import project_id_for
 
@@ -367,6 +378,9 @@ class Ledger:
     def _task_from_row(self, row: sqlite3.Row) -> dict:
         data = dict(row)
         data["acceptance_criteria"] = json.loads(data["acceptance_criteria"])
+        data["task_type"] = data.get("task_type") or "code"
+        data["inputs"] = json.loads(data.get("inputs_json") or "[]")
+        data["media_spec"] = json.loads(data.get("media_spec_json") or "{}")
         return data
 
     def list_tasks(self) -> list[dict]:
@@ -535,6 +549,9 @@ class Ledger:
             "acceptance_criteria": task["acceptance_criteria"],
             "executor": task["executor"],
             "reviewer": task["reviewer"],
+            "task_type": task.get("task_type") or "code",
+            "inputs": task.get("inputs") or [],
+            "media_spec": task.get("media_spec") or {},
         }
 
     def apply_plan(
@@ -593,8 +610,9 @@ class Ledger:
                 INSERT INTO tasks(
                   task_id, project_id, owner_brain_id, title, description, scope, out_of_scope,
                   acceptance_criteria, executor, reviewer, status, rework_count, rework_limit,
-                  plan_revision, dispatch_claim, blocked_reason, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?, NULL, NULL, ?, ?)
+                  plan_revision, dispatch_claim, blocked_reason, task_type, inputs_json, media_spec_json,
+                  created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?, NULL, NULL, ?, ?, ?, ?, ?)
                 """,
                 (
                     task["task_id"],
@@ -609,6 +627,9 @@ class Ledger:
                     signature["reviewer"],
                     rework_limit,
                     plan_revision,
+                    signature["task_type"],
+                    dumps(signature["inputs"]),
+                    dumps(signature["media_spec"]),
                     now,
                     now,
                 ),
@@ -627,7 +648,7 @@ class Ledger:
                 """
                 UPDATE tasks
                 SET title=?, description=?, scope=?, out_of_scope=?, acceptance_criteria=?,
-                    executor=?, reviewer=?, plan_revision=?, updated_at=?
+                    executor=?, reviewer=?, plan_revision=?, task_type=?, inputs_json=?, media_spec_json=?, updated_at=?
                 WHERE task_id=?
                 """,
                 (
@@ -639,6 +660,9 @@ class Ledger:
                     signature["executor"],
                     signature["reviewer"],
                     plan_revision,
+                    signature["task_type"],
+                    dumps(signature["inputs"]),
+                    dumps(signature["media_spec"]),
                     now,
                     task["task_id"],
                 ),
@@ -1181,8 +1205,8 @@ class Ledger:
             latest = self.latest_attempt(row["task_id"])
             if latest["attempt_id"] != attempt_id or task["status"] not in {"running", "blocked", "dispatched"}:
                 raise ConductorError("stale_delivery", "任务已停止或交付不属于当前尝试")
-            self._conn.execute("INSERT OR IGNORE INTO deliveries(delivery_id, attempt_id, summary, files_json, diff_stat, command_refs_json, checklist_json, raw_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                ("del-"+attempt_id, attempt_id, delivery["summary"], dumps(delivery["files"]), delivery["diff_stat"], dumps(delivery["commands"]), dumps(delivery["checklist"]), dumps(delivery), utcnow()))
+            self._conn.execute("INSERT OR IGNORE INTO deliveries(delivery_id, attempt_id, summary, files_json, diff_stat, command_refs_json, checklist_json, artifacts_json, raw_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                ("del-"+attempt_id, attempt_id, delivery["summary"], dumps(delivery["files"]), delivery["diff_stat"], dumps(delivery["commands"]), dumps(delivery["checklist"]), dumps(delivery.get("artifacts", [])), dumps(delivery), utcnow()))
             self._conn.execute("UPDATE attempts SET status='completed', updated_at=? WHERE attempt_id=?", (utcnow(), attempt_id))
             self._conn.execute("UPDATE tasks SET status='completed', dispatch_claim=NULL, blocked_reason=NULL, updated_at=? WHERE task_id=?", (utcnow(), row["task_id"]))
         return "del-" + attempt_id
@@ -1205,6 +1229,28 @@ class Ledger:
         if delivery is None:
             return None
         return attempt, delivery
+
+    def list_task_deliveries(self, task_id: str) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute(
+                """SELECT a.attempt_id, a.seq, d.created_at AS received_at, d.raw_json
+                   FROM attempts a JOIN deliveries d ON d.attempt_id = a.attempt_id
+                   WHERE a.task_id = ? ORDER BY a.seq DESC""", (task_id,),
+            ).fetchall()
+        return [{"attempt_id": r["attempt_id"], "seq": r["seq"], "received_at": r["received_at"],
+                 "delivery": json.loads(r["raw_json"])} for r in rows]
+
+    def latest_delivery_receipt(self) -> dict | None:
+        with self._lock:
+            row = self._conn.execute(
+                """SELECT a.task_id, a.attempt_id, a.seq, d.created_at AS received_at,
+                          substr(d.summary, 1, 240) AS summary
+                   FROM deliveries d JOIN attempts a ON a.attempt_id = d.attempt_id
+                   JOIN tasks t ON t.task_id = a.task_id
+                   WHERE t.project_id = ?
+                   ORDER BY d.created_at DESC, d.rowid DESC LIMIT 1""", (self.project_id,),
+            ).fetchone()
+        return dict(row) if row else None
 
     def insert_review(self, fields: dict) -> dict:
         now = utcnow()

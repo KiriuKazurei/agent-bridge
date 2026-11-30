@@ -4,7 +4,7 @@
 
 完整的分层、接口、执行策略和验收门禁见 [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md)。测试入口与当前结论见 [TESTING.md](TESTING.md)。
 
-DSH 单插件整合的目标职责、模型目录与选择、原生审批、MCP 生命周期及新增接口草案见 [DSH_PLUGIN_SPEC.md](DSH_PLUGIN_SPEC.md)；草案中的新增协议不表示当前运行时已经支持。
+DSH 单插件整合的目标职责、模型目录与选择、原生审批、MCP 生命周期及接口合同见 [DSH_PLUGIN_SPEC.md](DSH_PLUGIN_SPEC.md)。`bridge_control.py` 已实现由面板 HTTP 服务承载的控制面：运行信息与能力重新协商、在线实例定位、事件连续确认和管理命令持久化。事件拒绝不发布部分事实，命令能力检查复用协商结果；独立 headless 服务与真实宿主验收范围以 [TESTING.md](TESTING.md) 为准。
 
 原生 Codex / DSH 会话发现、桌面选择桥接、Codex → DSH 原生历史导入及离线交接边界见 [SESSION_MIGRATION.md](SESSION_MIGRATION.md)。发现直接读取原生存储；创建/恢复经 DSH 插件的独立持久操作队列和原生 API，回读确认后才报告完成，不把它混入任务派发或转移原任务归属。整体布局审视和迁移入口的视觉探索见 [UI_UX_REVIEW.md](UI_UX_REVIEW.md)。
 
