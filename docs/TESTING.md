@@ -1,5 +1,11 @@
 # 测试与验收
 
+Codex 配置热切换沿用 `tests/test_codex_executor_and_models.py`。桌面保存入口与 MCP 使用独立连接，在邮箱任务进行中切换模型，核对原请求、显式重载和下一次派发自动读取的新模型。
+
+同一套件的主动探针测试使用已退出的本机子进程和滞留的执行文件，在没有 Agent 回报时验证后台采样和尝试收尾。stdio 集成测试覆盖绑定项目后自动启动探针。
+
+桌面停止操作沿用 `tests/test_panel.py` 和 `tests/test_codex_executor_and_models.py`。交互式 Windows 桌面先运行 `scripts/build-desktop.ps1 -Deploy`，设置 `CONDUCTOR_TEST_NATIVE_STOP=1` 后运行 `pytest tests/test_panel.py -k agent_opens_desktop`，实际从 MCP 调用拉起 Qt 窗口、复用该窗口、点击停止按钮并核验测试 CLI 退出。常规测试关闭桌面自启并覆盖停止路由、过期尝试和执行进程树收尾。
+
 ## 2026-11-30 Codex 派发到真实 Cursor CLI
 
 - 在 `.run-data/live/cursor-transcript-20261130/project` 的隔离账本，当前真实 Codex 聊天通过 Conductor MCP 把同一任务的两个尝试派发至已登录的 Windows Cursor CLI。主控核对首轮的 `PREVIEW 21` 并退回整改，第二轮独立复验 `RESULT 21` 后验收。

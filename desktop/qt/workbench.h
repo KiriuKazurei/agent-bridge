@@ -62,6 +62,7 @@ class Workbench : public QWidget {
     QPushButton *editBinding = new QPushButton("Agent 接入");
     ElidedLabel *dispatchSummary = new ElidedLabel, *dispatchNext = new ElidedLabel;
     QPushButton *showDispatch = new QPushButton("查看任务");
+    QPushButton *stopTask = new QPushButton("停止任务");
     QPushButton *showApproval = new QPushButton("查看审批");
     QWidget *dispatchRow = new QWidget;
     QWidget *deliveryRow = new QWidget;
@@ -117,6 +118,7 @@ protected:
     bool eventFilter(QObject *watched, QEvent *event) override;
 public:
     explicit Workbench(QWidget *parent = nullptr);
+    std::function<void(QString, QString)> stopRequested;
     std::function<void(QString)> taskSelected;
     std::function<void(int)> navigateRequested;
     std::function<void()> transcriptRequested;

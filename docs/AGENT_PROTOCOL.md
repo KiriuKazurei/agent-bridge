@@ -36,7 +36,11 @@ TaskEnvelope **没有 cwd 字段**。子 Agent 使用桥接启动的真实 cwd�
 
 `conductor_dsh_configure` 可选 reasoning_effort：省略表示保留当前配置；显式 null 表示不向原生请求声明 effort，与 off/high 不等价。旧 dsh-options.json 只在正式 TOML 没有该选项时兼容读取；新请求把选项冻结到 mailbox 和 attempt.runtime.execution_options，原生实际请求头另存 effective_options。旧 attempt 的 prompt/模型选择不会被新配置改写。
 
-配置外部修改后，describe.configuration 给出 disk_revision、effective_revision 和 stale。派发发现 stale 时拒绝继续，先用 conductor_config_reload 安全刷新；无须另起相同身份进程。活动、审批、取消未完成和 unknown 均不能切换策略；已排空的 failed 不属于 project_busy。
+配置外部修改后，describe.configuration 给出 disk_revision、effective_revision 和 stale。Codex 模型、Provider、推理强度、执行模式和沙箱支持热切换。桌面和 MCP 可在任务运行、中断或派发结果未知时保存。已派发的尝试沿用原路由，后续派发自动加载新默认值，也可用 conductor_config_reload 立即刷新。涉及其他执行策略时，仍需在项目空闲后重载。
+
+MCP 绑定项目后和桌面服务运行期间，后台每 10 秒主动观察主控会话与活动尝试。用 conductor_agent_probe 查看采样时间、过期标记及每个尝试的证据。Codex、DSH 和 Antigravity 可读取原生会话状态，Cursor 可观察指定会话记录的写入时间。其他主控可观察 MCP 进程，缺少原生轮次证据时执行状态为 unknown。Codex、Cursor、Antigravity 本机 CLI 尝试核对系统进程及日志进展，120 秒无输出或重复输出供排查。连续两次确认进程退出而执行文件仍报运行时，桌面服务或有写权限的原主控可记录执行器缺少退出回执，并保留原有交付文件。探针不会自动重派。
+
+Windows 上，绑定项目的 Agent 调用 MCP 时自动打开该项目的桌面工作台，重复调用复用已打开的窗口。无界面环境可设置 CONDUCTOR_DESKTOP_AUTOSTART=0。用户可在工作台所选任务的标题旁点击「停止任务」。Codex、Cursor、Antigravity 的新建本地 CLI 尝试会中断各自的进程树。DSH 通过原生取消请求收尾，桌面邮箱执行端应检查 conductor_worker_inbox 返回的 cancel_requested，收到本尝试的停止信号后中断工作，并用 conductor_worker_complete(status="cancelled") 确认。
 
 <!-- contract: conductor_configure -->
 ```json

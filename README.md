@@ -2,7 +2,7 @@
 
 Codex 或 Cursor 聊天负责计划与独立验收，DSH Desktop 和 Herdr 中的 Pi 等执行器完成任务。项目保存需求、依赖 DAG、每次执行与审查记录，并提供本地观察面板。
 
-实现版本 **0.2.1**。当前工程/契约验证与尚未完成的真实 Harness 验收分别见 [测试说明](docs/TESTING.md)。未连接的执行端会明确报不可用。
+实现版本 **0.2.2**。当前工程/契约验证与尚未完成的真实 Harness 验收分别见 [测试说明](docs/TESTING.md)。未连接的执行端会明确报不可用。
 
 原生桌面可直接发现 Codex / DSH 会话：“连接与设置 → 选择会话桥接”选择两端会话和执行模型；“会话迁移”选择原生 Codex 会话、检查预览后“导入到 DSH”。导入使用 DSH 原生 Session/Persistence API，保留源文件，不自动请求模型。正在运行的旧 DSH 插件需先重载。能力、Magpie 参考及边界见 [会话迁移](docs/SESSION_MIGRATION.md)。
 

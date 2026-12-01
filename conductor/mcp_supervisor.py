@@ -11,7 +11,7 @@ import threading
 
 from conductor.errors import ConductorError
 from conductor.models import check_request_id
-from conductor.config import config_revision
+from conductor.config import load_or_create_config
 from conductor.runtime import RUNTIME_NAMES, restart_generation
 
 
@@ -35,6 +35,7 @@ class Supervisor:
         self.binding = None
         self.identity = None
         self.effective_revision = None
+        self.non_route_policy = None
         self.project = None
         self.connected = False
         self.generation = ""
@@ -116,6 +117,18 @@ class Supervisor:
                 "restart_count": self.restart_count, "generation": self.generation,
                 "restart_error": self.restart_error, "restart_supported": True}
 
+    def _remember_revision(self, revision):
+        if revision == self.effective_revision and self.non_route_policy is not None:
+            return
+        self.effective_revision = revision
+        self.non_route_policy = None
+        try:
+            config = load_or_create_config(self.project / ".conductor/config.toml")
+            if config.revision == revision:
+                self.non_route_policy = config.non_route_policy()
+        except (OSError, ValueError):
+            pass
+
     def _restart(self, generation=None):
         target_generation = restart_generation(self.project) if generation is None else generation
         previous = self.worker.pid if self.worker else None
@@ -124,12 +137,16 @@ class Supervisor:
             if self.connected:
                 if self.worker is not None and self.worker.poll() is None:
                     current = self._payload(self._call("conductor_describe", {}))
-                    self.effective_revision = current["configuration"]["effective_revision"]
+                    self._remember_revision(current["configuration"]["effective_revision"])
                     if current["configuration"]["stale"]:
                         current = self._payload(self._call("conductor_config_reload", {}))
-                        self.effective_revision = current["configuration"]["effective_revision"]
-                elif config_revision(self.project / ".conductor/config.toml") != self.effective_revision:
-                    raise ConductorError("config_stale", "原工作进程不可用且配置已变化；先恢复原配置，不能绕过活动任务的改配守卫")
+                        self._remember_revision(current["configuration"]["effective_revision"])
+                else:
+                    config = load_or_create_config(self.project / ".conductor/config.toml")
+                    if config.revision != self.effective_revision:
+                        if config.non_route_policy() != self.non_route_policy:
+                            raise ConductorError("config_stale", "工作进程退出后其他执行策略已变化；请先恢复该策略")
+                        self.effective_revision = config.revision
             self._close_worker()
             replacing = True
             self._start()
@@ -200,7 +217,7 @@ class Supervisor:
                                 self.binding = dict(arguments)
                                 self.identity = context
                                 self.project = Path(context["project_path"]).resolve()
-                                self.effective_revision = self._payload(self._call("conductor_describe", {}))["configuration"]["effective_revision"]
+                                self._remember_revision(self._payload(self._call("conductor_describe", {}))["configuration"]["effective_revision"])
                                 self.generation = restart_generation(self.project)
                                 self.observed_generation = self.generation
                                 self.connected = True
@@ -211,8 +228,8 @@ class Supervisor:
                         if not result.get("isError"):
                             payload = self._payload(result)
                             configuration = payload.get("configuration") if isinstance(payload, dict) else None
-                            if configuration:
-                                self.effective_revision = configuration["effective_revision"]
+                            if configuration and self.connected:
+                                self._remember_revision(configuration["effective_revision"])
                     return {"jsonrpc": "2.0", "id": msg_id, "result": result}
                 result = self._request(method, message.get("params"))
                 result["id"] = msg_id

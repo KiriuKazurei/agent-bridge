@@ -73,6 +73,8 @@ def native_codex_status(project, session_id, *, now=None):
                 result.update(state='aborted', runtime_detail='最后一轮已由 Codex 原生中止事件确认')
             elif lifecycle and lifecycle['kind'] == 'task_started' and activity and now - activity['time'] < 120:
                 result.update(state='working', runtime_detail='Codex 原生轮次已开始，且最近 120 秒内有运行事件')
+            elif lifecycle and lifecycle['kind'] == 'task_started':
+                result.update(progress='no_recent_events', runtime_detail='Codex 轮次尚无结束事件，最近 120 秒未观察到新的运行事件')
             return result
         except (OSError, ValueError, TypeError, KeyError, AttributeError, sqlite3.Error):
             continue

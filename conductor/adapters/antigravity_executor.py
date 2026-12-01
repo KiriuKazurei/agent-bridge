@@ -5,10 +5,12 @@ import json
 import os
 from pathlib import Path
 import shutil
+import socket
 import subprocess
 import threading
 import time
 
+from conductor.cli_supervisor import supervised_command
 from conductor.adapters.base import WorkerHandle
 from conductor.errors import ConductorError
 from conductor.failures import classify_failure
@@ -244,7 +246,7 @@ class AntigravityExecutorAdapter:
         creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) if os.name == "nt" else 0
         try:
             proc = subprocess.Popen(
-                [binary, "-p"],
+                supervised_command(self.root / f"{handle.name}.cancel", [binary, "-p"]),
                 cwd=handle.cwd,
                 stdin=subprocess.PIPE,
                 stdout=stdout_file,
@@ -266,6 +268,7 @@ class AntigravityExecutorAdapter:
                 "status": "working",
                 "mode": "cli",
                 "pid": proc.pid,
+                "process_host": socket.gethostname(),
                 "cwd": handle.cwd,
                 "stdout_path": str(stdout_path),
                 "stderr_path": str(stderr_path),
@@ -282,8 +285,8 @@ class AntigravityExecutorAdapter:
                 with self._lock:
                     self._procs.pop(handle.name, None)
             current = self._read_state(handle.name)
-            if current.get("status") == "cancelled":
-                current.update(drained=True, exit_code=code, updated_at=time.time())
+            if current.get("status") == "cancelled" or (self.root / f"{handle.name}.stopped").exists():
+                current.update(status="cancelled", drained=True, exit_code=code, updated_at=time.time())
                 _atomic_write_json(state_path, current)
                 return
             payload = {
@@ -320,6 +323,10 @@ class AntigravityExecutorAdapter:
         state = self._read_state(handle.name)
         if state.get("attempt_id") != handle.name:
             return "unknown"
+        if (self.root / f"{handle.name}.stopped").is_file():
+            return "cancelled"
+        if state.get("mode") == "mailbox" and not state.get("claimed_by") and (self.root / f"{handle.name}.cancel").is_file():
+            return "cancelled"
         value = state.get("status", "unknown")
         if value == "completed":
             return "idle" if state.get("drained", True) else "working"
@@ -330,24 +337,7 @@ class AntigravityExecutorAdapter:
         return "unknown"
 
     def cancel(self, handle: WorkerHandle) -> None:
-        mode = handle.pane_id or self._read_state(handle.name).get("mode", "mailbox")
-        if mode == "mailbox":
-            (self.root / f"{handle.name}.cancel").touch(exist_ok=True)
-        with self._lock:
-            proc = self._procs.get(handle.name)
-        if proc is not None and proc.poll() is None:
-            try:
-                proc.terminate()
-            except OSError:
-                pass
-        state = self._read_state(handle.name)
-        state.update(
-            attempt_id=handle.name,
-            status="cancelled",
-            drained=proc is None or proc.poll() is not None,
-            updated_at=time.time(),
-        )
-        _atomic_write_json(self._state_path(handle.name), state)
+        (self.root / f"{handle.name}.cancel").touch(exist_ok=True)
 
     def details(self, handle: WorkerHandle) -> dict:
         state = self._read_state(handle.name)

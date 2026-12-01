@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(ConductorDesktop VERSION 0.2.1 LANGUAGES CXX)
+project(ConductorDesktop VERSION 0.2.2 LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 find_package(Qt6 6.8 REQUIRED COMPONENTS Widgets Concurrent Svg)

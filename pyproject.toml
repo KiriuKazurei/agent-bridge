@@ -1,6 +1,6 @@
 [project]
 name = "agent-bridge"
-version = "0.2.1"
+version = "0.2.2"
 description = "Conductor: cross-harness task DAG, dispatch, and acceptance ledger on top of Herdr."
 readme = "docs/ARCHITECTURE.md"
 requires-python = ">=3.11"

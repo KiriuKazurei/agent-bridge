@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import traceback
 from pathlib import Path
@@ -24,6 +25,7 @@ TOOLS = [*RUNTIME_TOOLS,
         "project_path": {"type": "string"}, "session_id": {"type": "string"},
         "owner": {"type": "string"}, "host": {"type": "string", "enum": ["codex", "cursor", "antigravity", "dsh", "pi", "workbuddy"]}}, []),
     ("conductor_describe", "返回能力、策略、执行器和已注册主控。", {}, []),
+    ("conductor_agent_probe", "读取项目后台定期采样的主控原生会话、执行器进程和输出进展。包含采样时间与过期状态。", {}, []),
     ("conductor_dsh_configure", "保存当前项目的 DSH 原生父会话和明确选定的 provider/model；不派发任务，不修改其他项目。", {
         "session_id": {"type": "string", "minLength": 1},
         "provider": {"type": "string", "minLength": 1},
@@ -39,7 +41,7 @@ TOOLS = [*RUNTIME_TOOLS,
         "reasoning_effort": {"type": "string"},
         "exec_mode": {"type": "string", "enum": ["auto", "cli", "mailbox"]},
         "sandbox": {"type": "string", "enum": ["", "read-only", "workspace-write", "danger-full-access"]}}, []),
-    ("conductor_config_reload", "无活动/审批/未知执行时刷新磁盘配置；保留当前主控身份，返回生效和磁盘 revision。", {}, []),
+    ("conductor_config_reload", "热重载 Codex 模型、Provider、推理强度、执行模式和沙箱配置。其他执行策略变更需等待项目空闲。返回生效和磁盘 revision。", {}, []),
     ("conductor_configure", "显式设置未来执行策略并安全刷新；不修改已有任务预算，不启动任务。", {
         "workspace_mode": {"type": "string", "enum": ["worktree", "shared"]},
         "single_active_worker": {"type": "boolean"}, "max_active_workers": {"type": "integer", "minimum": 1, "maximum": 32},
@@ -201,7 +203,7 @@ TOOLS = [*RUNTIME_TOOLS,
     ("conductor_worker_complete", "桌面端执行器在写完 delivery.json（及图片/视频产物）后回报完成或失败，供主控收取交付。",
      {"harness": {"type": "string", "enum": ["cursor", "antigravity", "codex"]},
       "attempt_id": {"type": "string"},
-      "status": {"type": "string", "enum": ["completed", "failed"]},
+      "status": {"type": "string", "enum": ["completed", "failed", "cancelled"]},
       "error": {"type": "string"}}, ["harness", "attempt_id", "status"]),
 ]
 
@@ -234,6 +236,7 @@ class ConductorMcp:
         self._handlers = {
             "conductor_connect": self._connect,
             "conductor_describe": self._describe,
+            "conductor_agent_probe": self._agent_probe,
             "conductor_dsh_configure": self._dsh_configure,
             "conductor_codex_models": self._codex_models,
             "conductor_codex_configure": self._codex_configure,
@@ -386,8 +389,13 @@ class ConductorMcp:
         return {"project_path": str(self.gateway.context.project_path), **arguments,
                 "configuration": result["configuration"], "availability": self.gateway.registry.desktop.availability()}
 
+    def _agent_probe(self, _arguments):
+        self.gateway._need_connect()
+        return self.gateway.agent_probe.latest()
+
     def _codex_models(self, arguments):
-        cfg = self.gateway.config if self.gateway is not None else None
+        from conductor.config import load_or_create_config
+        cfg = load_or_create_config(self.gateway.ledger.root / "config.toml") if self.gateway is not None else None
         return discover_codex_models(
             include_hidden=bool(arguments.get("include_hidden", False)),
             fetch_remote=bool(arguments.get("fetch_remote", False)),
@@ -543,6 +551,7 @@ def serve(gateway) -> None:
     from conductor.controller_presence import ControllerPresence
     server = ConductorMcp(gateway)
     presence = ControllerPresence()
+    probe = None
     try:
         while True:
             try:
@@ -560,6 +569,15 @@ def serve(gateway) -> None:
                 response = server.handle(message)
                 if server.gateway is not None and server.gateway.connected:
                     presence.bind(server.gateway.context.public())
+                    if probe is None:
+                        probe = server.gateway.agent_probe
+                        probe.start()
+                    if tool and os.environ.get("CONDUCTOR_DESKTOP_AUTOSTART", "1") != "0":
+                        from conductor.desktop_launcher import ensure_desktop
+                        try:
+                            ensure_desktop(server.gateway)
+                        except (OSError, ValueError) as exc:
+                            print(f"Conductor desktop: {exc}", file=sys.stderr)
             except Exception:
                 traceback.print_exc(file=sys.stderr)
                 msg_id = message.get("id") if isinstance(message, dict) else None
@@ -569,6 +587,8 @@ def serve(gateway) -> None:
             if tool:
                 presence.end()
     finally:
+        if probe is not None:
+            probe.close()
         presence.close()
 
 

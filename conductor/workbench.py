@@ -130,7 +130,7 @@ def build_workbench(gateway, graph, approval_items=None):
         projected.append({**task, "controller_id": controller_id, "worker_id": worker_id,
             "controller_label": agents[controller_id]["label"], "native_parent_session_id": native_parent,
             "native_session_id": runtime.get("native_session_id"), "attempt_count": len(attempts),
-            "artifact_count": artifact_count,
+            "artifact_count": artifact_count, "current_attempt_id": latest["attempt_id"] if latest else None,
             "live_progress": live_progress,
             "phase": phase(task["status"], bool(latest), runtime, task.get("blocked_reason")), "upstream": upstream, "downstream": downstream,
             "upstream_accepted": sum(tasks.get(t, {}).get("status") == "accepted" for t in upstream),

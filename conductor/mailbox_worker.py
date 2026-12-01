@@ -58,13 +58,18 @@ def worker_inbox(gateway, harness: str, *, include_claimed: bool = False) -> dic
     root.mkdir(parents=True, exist_ok=True)
     _touch_presence(root, harness, gateway.context)
     items = []
+    cancellations = []
     for req_path in sorted(root.glob("*.request.json")):
         req = _read_json(req_path)
         attempt_id = req.get("attempt_id")
         if not isinstance(attempt_id, str) or not attempt_id:
             continue
         state = _read_json(root / f"{attempt_id}.state.json")
-        if (root / f"{attempt_id}.cancel").exists() or state.get("status") in {"completed", "failed", "cancelled"}:
+        if (root / f"{attempt_id}.cancel").exists():
+            if state.get("claimed_by") == f"{gateway.context.host}:{gateway.context.session_id or gateway.context.owner}":
+                cancellations.append(attempt_id)
+            continue
+        if state.get("status") in {"completed", "failed", "cancelled"}:
             continue
         claimed = bool(state.get("claimed_by"))
         if claimed and not include_claimed:
@@ -86,6 +91,7 @@ def worker_inbox(gateway, harness: str, *, include_claimed: bool = False) -> dic
         "mailbox_dir": str(root),
         "presence_updated": True,
         "items": items,
+        "cancel_requested": cancellations,
     }
 
 
@@ -133,8 +139,8 @@ def worker_claim(gateway, harness: str, attempt_id: str) -> dict:
 def worker_complete(gateway, harness: str, attempt_id: str, status: str, *, error: str = "") -> dict:
     """Report completion or failure after writing delivery.json (and any media artifacts)."""
     check_id(attempt_id, "attempt_id")
-    if status not in {"completed", "failed"}:
-        raise ConductorError("invalid_args", "status 只能是 completed 或 failed")
+    if status not in {"completed", "failed", "cancelled"}:
+        raise ConductorError("invalid_args", "status 只能是 completed、failed 或 cancelled")
     root = _mailbox_root(gateway, harness)
     root.mkdir(parents=True, exist_ok=True)
     _touch_presence(root, harness, gateway.context)
@@ -142,6 +148,10 @@ def worker_complete(gateway, harness: str, attempt_id: str, status: str, *, erro
     state = _read_json(state_path)
     if not state and not (root / f"{attempt_id}.request.json").is_file():
         raise ConductorError("not_found", f"未找到尝试状态: {attempt_id}")
+    if (root / f"{attempt_id}.cancel").exists():
+        if state.get("claimed_by") and state["claimed_by"] != f"{gateway.context.host}:{gateway.context.session_id or gateway.context.owner}":
+            raise ConductorError("not_owner", "取消请求需要由认领此尝试的会话确认")
+        status = "cancelled"
     state.update(
         attempt_id=attempt_id,
         status=status,

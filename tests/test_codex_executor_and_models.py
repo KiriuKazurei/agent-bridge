@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import time
 from pathlib import Path
+import pytest
 
 from conductor.adapters.codex_executor import CodexExecutorAdapter
 from conductor.adapters.herdr import MemoryHerdrBackend
@@ -299,6 +300,16 @@ def test_codex_mailbox_worker_and_mcp_tools(tmp_path: Path, monkeypatch):
     disp = mcp.gateway.dispatch("req-mb-disp", "T-MB-1")
     attempt_id = disp["attempt_id"]
 
+    # Independent desktop and MCP connections share the file, not Python objects.
+    panel = build_gateway(mcp.gateway.context)
+    changed = handle_locked_post(panel, "/api/codex/configure", {"model": "next-model"})
+    assert changed["codex"]["default_model"] == "next-model"
+    assert not mcp.call("conductor_config_reload", {})["isError"]
+    assert mcp.gateway.config.codex_default_model == "next-model"
+    assert not mcp.call("conductor_codex_configure", {"model": "third-model"})["isError"]
+    _, models = handle_unlocked_get(panel, "/api/codex/models", {})
+    assert models["project_codex_route"]["default_model"] == "third-model"
+
     inbox1 = json.loads(mcp.call("conductor_worker_inbox", {"harness": "codex"})["content"][0]["text"])
     assert len(inbox1["items"]) == 1
     assert inbox1["items"][0]["attempt_id"] == attempt_id
@@ -327,3 +338,91 @@ def test_codex_mailbox_worker_and_mcp_tools(tmp_path: Path, monkeypatch):
     assert done["isError"] is False
     final_task = mcp.gateway.status("T-MB-1")["tasks"][0]
     assert final_task["status"] == "completed"
+    handle_locked_post(panel, "/api/codex/configure", {"model": "latest-model"})
+    from tests.conftest import requirement, task
+    mcp.gateway.plan_apply("next-plan", "rev-2", [requirement()], [
+        task("next", "Next", ["req-1"], executor="codex:mailbox", reviewer="antigravity:default")
+    ], [])
+    mcp.gateway.dispatch("next-dispatch", "next")
+    inbox = json.loads(mcp.call("conductor_worker_inbox", {"harness": "codex"})["content"][0]["text"])
+    assert any(item["model"] == "latest-model" for item in inbox["items"])
+
+
+@pytest.mark.parametrize("has_delivery", [True, False])
+def test_periodic_probe_observes_controller_and_exit_without_agent_report(gateway, has_delivery):
+    import socket
+    import subprocess
+    import sys
+    from conductor.agent_probe import ProjectProbe
+    from tests.conftest import requirement, task
+
+    gateway.configure({"codex_exec_mode": "mailbox"})
+    from conductor.mailbox_worker import worker_inbox
+    worker_inbox(gateway, "codex")
+    gateway.plan_apply("plan", "rev", [requirement()], [
+        task("lost", "Lost worker", ["req-1"], executor="codex:mailbox", reviewer="antigravity:default")
+    ], [])
+    attempt = gateway.dispatch("dispatch", "lost")["attempt_id"]
+    state_path = gateway.registry.codex.root / (attempt + ".state.json")
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    child = subprocess.Popen([sys.executable, "-c", "pass"])
+    child.wait(timeout=5)
+    state.update(mode="cli", status="working", pid=child.pid, process_host=socket.gethostname())
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+    if has_delivery:
+        runtime = json.loads(gateway.ledger.latest_attempt("lost")["runtime_json"])
+        delivery = Path(runtime["delivery_path"])
+        delivery.parent.mkdir(parents=True, exist_ok=True)
+        delivery.write_text("{}", encoding="utf-8")
+    probe = ProjectProbe(gateway, interval=0.1)
+    probe.start()
+    try:
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and gateway.ledger.get_task("lost")["status"] == "running":
+            time.sleep(0.05)
+        report = probe.latest()
+        assert gateway.context.brain_id in report["controllers"]
+        assert report["executors"][attempt]["state"] == "exited"
+        assert report["executors"][attempt]["delivery_present"] is has_delivery
+        assert gateway.ledger.get_task("lost")["status"] == "failed"
+        assert len(gateway.ledger.list_attempts("lost")) == 1
+    finally:
+        probe.close()
+
+
+def test_probe_distinguishes_quiet_process_and_repeating_output(tmp_path):
+    import os
+    from conductor.agent_probe import _log_activity, process_state
+    assert process_state(os.getpid(), time.time()) == "present"
+    assert process_state(None) == "unknown"
+    assert _log_activity(tmp_path, "codex") == (0, False)
+    log = tmp_path / "codex.stdout.log"
+    log.write_text("invoke tool\nretry\n" * 12, encoding="utf-8")
+    assert _log_activity(tmp_path, "codex") == (log.stat().st_mtime, True)
+    log.write_text("completed\n", encoding="utf-8")
+    assert _log_activity(tmp_path, "codex") == (log.stat().st_mtime, False)
+
+
+def test_cli_stop_from_another_process_terminates_worker_and_child(tmp_path):
+    import subprocess
+    import sys
+    from conductor.agent_probe import process_state
+    from conductor.cli_supervisor import supervised_command
+    marker = tmp_path / "attempt.cancel"
+    pid_file = tmp_path / "pids"
+    script = ("import os,subprocess,sys,time,pathlib; "
+              "p=subprocess.Popen([sys.executable,'-c','import time;time.sleep(40)']); "
+              "pathlib.Path(sys.argv[1]).write_text(str(os.getpid())+' '+str(p.pid)); time.sleep(40)")
+    command = supervised_command(marker, [sys.executable, "-c", script, str(pid_file)])
+    with subprocess.Popen(command) as proc:
+        try:
+            deadline = time.monotonic() + 8
+            while not pid_file.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            pids = list(map(int, pid_file.read_text().split()))
+            marker.touch()
+            proc.wait(timeout=5)
+            assert all(process_state(pid) == "exited" for pid in pids)
+            assert marker.with_suffix(".stopped").exists()
+        finally:
+            marker.touch()

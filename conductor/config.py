@@ -12,6 +12,11 @@ from pathlib import Path
 
 from conductor.models import ROOT
 
+CODEX_ROUTE_KEYS = frozenset({
+    "codex_default_model", "codex_default_provider", "codex_reasoning_effort",
+    "codex_exec_mode", "codex_sandbox",
+})
+
 DEFAULT_CONFIG = """\
 default_executor = "dsh:desktop"
 default_reviewer = "codex:default"
@@ -99,6 +104,9 @@ class ConductorConfig:
     media_max_video_bytes: int = 524288000
     review_commands: list[str] = field(default_factory=list)
 
+    def non_route_policy(self) -> dict:
+        return {key: value for key, value in vars(self).items() if key not in CODEX_ROUTE_KEYS and key != "revision"}
+
     def public(self) -> dict:
         return {
             "default_executor": self.default_executor,
@@ -181,12 +189,17 @@ def load_or_create_config(path: Path) -> ConductorConfig:
     if not path.exists():
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(DEFAULT_CONFIG, encoding="utf-8")
-    data = tomllib.loads(path.read_text(encoding="utf-8"))
+    content = path.read_bytes()
+    digest = hashlib.sha256(content)
+    data = tomllib.loads(content.decode("utf-8"))
     legacy = path.with_name("dsh-options.json")
-    if "dsh_reasoning_effort" not in data and legacy.exists():
-        data["dsh_reasoning_effort"] = json.loads(legacy.read_text(encoding="utf-8")).get("reasoningEffort")
+    if legacy.exists():
+        legacy_content = legacy.read_bytes()
+        digest.update(legacy_content)
+        if "dsh_reasoning_effort" not in data:
+            data["dsh_reasoning_effort"] = json.loads(legacy_content).get("reasoningEffort")
     config = config_from_data(data)
-    config.revision = config_revision(path)
+    config.revision = digest.hexdigest()
     return config
 
 

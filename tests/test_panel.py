@@ -1,5 +1,6 @@
 """Loopback HTTP read interface; uses the shared ledger and no external Agent."""
 import json
+import os
 import threading
 from pathlib import Path
 from urllib.request import Request, build_opener, ProxyHandler
@@ -183,6 +184,8 @@ def test_desktop_recovers_after_backend_crash_and_refuses_live_instance(gateway)
     child = start()
     try:
         original = descriptor.read_bytes()
+        from conductor.desktop_launcher import ensure_desktop
+        assert ensure_desktop(gateway) == "running"
         duplicate = subprocess.run(command, input=b"", capture_output=True, timeout=15)
         assert duplicate.returncode != 0
         assert descriptor.read_bytes() == original
@@ -197,6 +200,77 @@ def test_desktop_recovers_after_backend_crash_and_refuses_live_instance(gateway)
     finally:
         if child.poll() is None:
             child.kill(); child.communicate()
+
+
+def test_desktop_stop_targets_current_attempt(gateway, backend):
+    from conductor.panel_routes import HUMAN_POST_ROUTES, handle_locked_post
+    from conductor.errors import ConductorError
+    backend.producer = None
+    gateway.plan_apply("plan", "v1", **chain_plan())
+    attempt = gateway.dispatch("dispatch", "t1")["attempt_id"]
+    route = "/api/tasks/stop"
+    assert route in HUMAN_POST_ROUTES
+    with pytest.raises(ConductorError, match="尝试"):
+        handle_locked_post(gateway, route, {"project": str(gateway.context.project_path), "task_id": "t1", "attempt_id": "previous"})
+    result = handle_locked_post(gateway, route, {"project": str(gateway.context.project_path), "task_id": "t1", "attempt_id": attempt})
+    assert result["status"] == "cancelled"
+    assert gateway.ledger.get_task("t2")["status"] != "cancelled"
+
+
+@pytest.mark.skipif(os.environ.get("CONDUCTOR_TEST_NATIVE_STOP") != "1", reason="requires interactive Windows desktop")
+def test_agent_opens_desktop_and_native_stop_ends_real_cli(gateway, monkeypatch):
+    import subprocess
+    import sys
+    import time
+    from tests.conftest import McpClient, mcp_process, requirement, task
+    project = gateway.context.project_path
+    monkeypatch.setenv("CONDUCTOR_DESKTOP_AUTOSTART", "1")
+    gateway.configure({"workspace_mode": "shared", "codex_cli_bin": sys.executable})
+    monkeypatch.setattr(gateway.registry.codex, "_build_cli_command",
+                        lambda *args: [sys.executable, "-c", "import sys,time;sys.stdin.read();time.sleep(90)"])
+    gateway.plan_apply("ui-plan", "rev", [requirement()], [
+        task("stop-me", "桌面停止验收", ["req-1"], executor="codex:cli", reviewer="antigravity:default")
+    ], [])
+    aid = gateway.dispatch("ui-dispatch", "stop-me")["attempt_id"]
+    client = McpClient(mcp_process(project))
+    receipt = gateway.ledger.root / "desktop-launch.json"
+    shell = r"C:\Program Files\PowerShell\7\pwsh.exe"
+    try:
+        client.request("initialize")
+        assert not client.tool("conductor_connect")[0]["isError"]
+        pid = int(json.loads(receipt.read_bytes())["pid"])
+        assert not client.tool("conductor_describe")[0]["isError"]
+        assert json.loads(receipt.read_bytes())["pid"] == pid
+        click = """
+Add-Type -AssemblyName UIAutomationClient
+$condition = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty, '停止所选任务的当前尝试')
+for ($i = 0; $i -lt 80; $i++) {
+    $window = (Get-Process -Id GUI_PID).MainWindowHandle
+    if ($window) {
+        $root = [Windows.Automation.AutomationElement]::FromHandle($window)
+        $button = $root.FindFirst([Windows.Automation.TreeScope]::Descendants, $condition)
+        if ($button -and $button.Current.IsEnabled) {
+            $button.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+            exit 0
+        }
+    }
+    Start-Sleep -Milliseconds 200
+}
+exit 1
+"""
+        subprocess.run([shell, "-Command", click.replace("GUI_PID", str(pid))], check=True, timeout=30)
+        deadline = time.monotonic() + 8
+        while gateway.ledger.get_task("stop-me")["status"] != "cancelled" and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert gateway.ledger.get_task("stop-me")["status"] == "cancelled"
+        assert (gateway.registry.codex.root / (aid + ".stopped")).exists()
+    finally:
+        client.close()
+        (gateway.registry.codex.root / (aid + ".cancel")).touch()
+        if receipt.is_file():
+            pid = int(json.loads(receipt.read_bytes())["pid"])
+            subprocess.run([shell, "-Command", f"(Get-Process -Name ConductorDesktop | Where-Object Id -eq {pid}).CloseMainWindow()"],
+                           timeout=10, check=False)
 
 
 def test_panel_auth_state_and_task_details(gateway):
@@ -469,6 +543,21 @@ def test_controller_heartbeat_tracks_real_connection_activity_and_independent_in
         first.close(); second.close()
     row = next(item for item in connection_snapshot(gateway)['agents'] if item['kind'] == 'controller')
     assert row['status'] == 'offline'
+
+
+def test_antigravity_probe_reads_only_matching_native_session(project, tmp_path):
+    import sqlite3
+    from conductor.agent_probe import antigravity_session
+    dbpath = tmp_path / "summaries.db"
+    with sqlite3.connect(dbpath) as db:
+        db.execute("create table conversation_summaries(conversation_id,workspace_uris,status,killed,last_modified_time)")
+        db.execute("insert into conversation_summaries values(?,?,?,?,?)",
+                   ("session", json.dumps([project.as_uri()]), "CASCADE_RUN_STATUS_RUNNING", 0, "2026-12-01 12:00:00+00:00"))
+    assert antigravity_session(dbpath, project, "session")["state"] == "working"
+    assert antigravity_session(dbpath, tmp_path, "session")["state"] == "unknown"
+    with sqlite3.connect(dbpath) as db:
+        db.execute("update conversation_summaries set killed=1")
+    assert antigravity_session(dbpath, project, "session")["state"] == "aborted"
 
 
 @pytest.mark.parametrize('terminal, age, expected', [(None, 1, 'working'), ('task_complete', 1, 'idle'),

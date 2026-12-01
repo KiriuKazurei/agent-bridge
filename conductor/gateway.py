@@ -8,9 +8,10 @@ import shlex
 import subprocess
 
 from conductor import __version__
+from conductor.agent_probe import ProjectProbe
 from conductor.adapters.herdr import CliHerdrBackend
 from conductor.adapters.registry import AdapterRegistry
-from conductor.config import ConductorConfig, config_revision, load_or_create_config, patch_config, resolve_herdr_bin
+from conductor.config import CODEX_ROUTE_KEYS, ConductorConfig, config_revision, load_or_create_config, patch_config, resolve_herdr_bin
 from conductor.context import BrainContext
 from conductor.errors import ConductorError
 from conductor.failures import CLASSIFIER_REVISION
@@ -63,6 +64,7 @@ class Gateway(GatewayPlanningMixin, GatewayExecutionMixin, GatewayReviewMixin):
         from conductor.approvals import ApprovalBroker
 
         self.approvals = ApprovalBroker(self)
+        self.agent_probe = ProjectProbe(self)
 
     def connect(self) -> dict:
         if self.context.session_binding != "user_bound" or not self.context.session_id:
@@ -104,8 +106,30 @@ class Gateway(GatewayPlanningMixin, GatewayExecutionMixin, GatewayReviewMixin):
         }
 
     def _check_config_current(self):
-        if config_revision(self.ledger.root / "config.toml") != self.config.revision:
+        path = self.ledger.root / "config.toml"
+        if config_revision(path) != self.config.revision and not self._reload_codex_route(path):
             raise ConductorError("config_stale", "磁盘配置已变化；先调用 conductor_config_reload，禁止用旧策略派发")
+
+    def _reload_codex_route(self, path, *, apply_with_pending_policy=False):
+        fresh = load_or_create_config(path)
+        fresh.herdr_bin = resolve_herdr_bin(fresh.herdr_bin)
+        fresh.herdr_pane = os.environ.get("CONDUCTOR_HERDR_PANE") or fresh.herdr_pane
+        policy_current = fresh.non_route_policy() == self.config.non_route_policy()
+        if policy_current or apply_with_pending_policy:
+            route = {key: getattr(fresh, key) for key in CODEX_ROUTE_KEYS}
+            if policy_current:
+                route["revision"] = fresh.revision
+            self.config.__dict__.update(route)
+        return policy_current
+
+    def save_codex_route(self, values):
+        if not CODEX_ROUTE_KEYS.issuperset(values):
+            raise ValueError("invalid Codex route fields")
+        path = self.ledger.root / "config.toml"
+        with self.ledger.configuration_guard():
+            if values:
+                patch_config(path, values)
+            self._reload_codex_route(path, apply_with_pending_policy=True)
 
     def _assert_quiescent(self, *, sync=True):
         if sync:
@@ -127,6 +151,13 @@ class Gateway(GatewayPlanningMixin, GatewayExecutionMixin, GatewayReviewMixin):
 
     def configure(self, values: dict | None = None) -> dict:
         self._need_write()
+        if values is not None and CODEX_ROUTE_KEYS.issuperset(values):
+            self.save_codex_route(values)
+            return self.describe()
+        if values is None:
+            with self.ledger.configuration_guard():
+                if self._reload_codex_route(self.ledger.root / "config.toml"):
+                    return self.describe()
         self._sync_all()
         with self.ledger.configuration_guard():
             self._assert_quiescent(sync=False)

@@ -20,7 +20,7 @@
 
 以下固定项目注册仍兼容，用于明确需要限制为单项目的部署；一般无需再添加。
 
-运行期间修改项目策略请使用 conductor_configure / conductor_config_reload，并核对 describe.configuration 的磁盘与生效 revision。磁盘已改而未刷新时 dispatch 会拒绝使用旧策略。conductor_dsh_configure 已允许已排空的失败任务更换未来路由，reasoning_effort=null 表示不声明；不会替旧任务增加重试次数。基础设施重试使用 conductor_retry，代码质量整改才使用 rework；已有任务预算需要明确授权和审计，详见 [通信标准](AGENT_PROTOCOL.md)。
+运行期间，桌面模型配置和 conductor_codex_configure 均可热切换项目 Codex 默认值。下一次派发自动读取新值，已派发的命令保留原参数。其他项目策略使用 conductor_configure / conductor_config_reload，并核对 describe.configuration 的磁盘与生效 revision。conductor_dsh_configure 允许已排空的失败任务更换未来路由，reasoning_effort=null 表示不声明。基础设施重试使用 conductor_retry，代码质量整改使用 rework，已有任务预算的调整需要明确授权和审计，详见 [通信标准](AGENT_PROTOCOL.md)。
 
 用户确认旧任务已作废时，由持有任务所有权的原主控调用 conductor_dependencies_update 显式替换/撤销未执行下游的硬依赖。plan_apply 省略旧边和取消旧任务都不会自动删除依赖。已取消且原生排空的任务用 conductor_resume，不把取消记成基础设施失败。父子 skill 合同修订 7 包含 Cursor 主控、标准参数、冲突处理和验收边界，详见通信标准。Cursor 主控的安装见 [CURSOR_SETUP.md](CURSOR_SETUP.md)。
 

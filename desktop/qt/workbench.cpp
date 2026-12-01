@@ -301,7 +301,19 @@ Workbench::Workbench(QWidget *parent) : QWidget(parent) {
     split->setChildrenCollapsible(false); split->addWidget(agentPane);
     auto *right = new QWidget; auto *rightLayout = new QVBoxLayout(right); rightLayout->setContentsMargins(0, 0, 0, 0); rightLayout->setSpacing(10);
     auto *header = new QVBoxLayout; header->setSpacing(4);
-    selectionTitle->setObjectName("taskHeading"); selectionTitle->setFixedHeight(32); header->addWidget(selectionTitle);
+    auto *titleRow = new QHBoxLayout;
+    selectionTitle->setObjectName("taskHeading"); selectionTitle->setFixedHeight(32);
+    titleRow->addWidget(selectionTitle, 1); titleRow->addWidget(stopTask); header->addLayout(titleRow);
+    stopTask->setObjectName("stopSelectedTask");
+    stopTask->setAccessibleName("停止所选任务的当前尝试");
+    stopTask->hide();
+    connect(stopTask, &QPushButton::clicked, this, [this]() {
+        const auto attempt = str(tasksById.value(selectedId), "current_attempt_id");
+        if (stopRequested && !attempt.isEmpty()) {
+            stopTask->setEnabled(false);
+            stopRequested(selectedId, attempt);
+        }
+    });
     selectionMeta->setObjectName("muted"); selectionMeta->setFixedHeight(22); header->addWidget(selectionMeta); rightLayout->addLayout(header); rightLayout->addLayout(toolbar);
     scopeLabel->setObjectName("paneTitle"); scopeLabel->setFixedHeight(24); rightLayout->addWidget(scopeLabel);
     cardScroll->setWidgetResizable(true); cardScroll->setFrameShape(QFrame::NoFrame);
@@ -835,6 +847,12 @@ void Workbench::selectTask(const QString &id, bool reveal) {
     renderSelection(); selectedVersion = QJsonDocument(tasksById.value(id)).toJson(QJsonDocument::Compact); if (taskSelected) taskSelected(id);
 }
 void Workbench::renderSelection() {
+    const auto selected = tasksById.value(selectedId);
+    const auto status = str(selected, "status");
+    stopTask->setVisible(!str(selected, "current_attempt_id").isEmpty() &&
+        (status == "dispatched" || status == "running" || status == "blocked" || status == "cancelling"));
+    stopTask->setEnabled(status != "cancelling");
+    stopTask->setText(status == "cancelling" ? "正在停止…" : "停止任务");
     updateTranscriptAttempts();
     const auto t = tasksById.value(selectedId); selectionMeta->setText(t.isEmpty() ? QString() : statusName(str(t, "status")) + "  ·  " + str(t, "executor").section(':', 0, 0).toUpper() + "  ·  " + shortSession(str(t, "native_session_id"))); selectionTitle->setText(t.isEmpty() ? "选择任务以查看详情" : str(t, "title"));
     // Tree/list folding never hides the independently selected task's detail pane.

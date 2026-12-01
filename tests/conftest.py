@@ -18,6 +18,11 @@ from conductor.gateway import build_gateway
 EVIDENCE = [{"kind": "log", "path": "artifacts/pytest.txt", "note": "passed"}]
 
 
+@pytest.fixture(autouse=True)
+def isolate_desktop_launch(monkeypatch):
+    monkeypatch.setenv("CONDUCTOR_DESKTOP_AUTOSTART", "0")
+
+
 def ok_delivery(summary: str = "done") -> dict:
     return {
         "task_id": "t1", "attempt_id": "t1-a1",

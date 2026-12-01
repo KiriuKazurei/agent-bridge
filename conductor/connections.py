@@ -217,7 +217,23 @@ def _build_connection_snapshot(gateway, now):
         agents.append({'id': 'codex:native', 'label': 'Codex', 'kind': 'controller', 'harness': 'codex',
                        'status': 'observed', 'source': 'codex_native_store', 'last_seen': None,
                        'probe_supported': True, 'detail': '已发现原生会话；连接和执行状态按会话证据显示', 'sessions': native_codex})
-    return {"checked_at": now, "heartbeat_ttl_seconds": HEARTBEAT_TTL, "agents": agents}
+    probe = gateway.agent_probe.latest()
+    if probe and not probe["stale"]:
+        for agent in agents:
+            brain_id = agent["id"].removeprefix("brain:")
+            native = probe["controllers"].get(brain_id, {})
+            if native.get("runtime_source") and agent.get("harness") != "codex":
+                for session in agent.get("sessions", []):
+                    if session["session_id"] == native["session_id"]:
+                        session.update({k: native[k] for k in ("state", "runtime_source", "runtime_detail",
+                                        "last_native_event_at", "progress") if k in native})
+            observed = [item for item in probe["executors"].values() if item.get("harness") == agent.get("harness")]
+            if observed and agent["kind"] == "executor":
+                names = {"exited": "进程已退出", "present": "进程存在", "repeated_output": "连续重复输出",
+                         "no_recent_output": "近两分钟无新输出", "unknown": "状态未知"}
+                detail = "，".join(f"{item['task_id']} · {names.get(item['state'], item['state'])}" for item in observed)
+                agent["detail"] += "。主动探针：" + detail
+    return {"checked_at": now, "heartbeat_ttl_seconds": HEARTBEAT_TTL, "agents": agents, "agent_probe": probe}
 
 
 def probe_connection(gateway, *, target='dsh:desktop', session_id=None, timeout=2.5):

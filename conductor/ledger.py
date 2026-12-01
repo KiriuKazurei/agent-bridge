@@ -387,6 +387,36 @@ class Ledger:
         with self._lock:
             return self._tasks_unlocked()
 
+    def probe_attempts(self):
+        with self._lock:
+            return [dict(row) for row in self._conn.execute("""
+                SELECT a.task_id, a.attempt_id, a.runtime_json, a.executor_ref, a.agent_name, a.pane_id,
+                       t.status AS task_status, t.owner_brain_id FROM tasks t
+                JOIN attempts a ON a.task_id=t.task_id AND a.seq=(
+                    SELECT MAX(seq) FROM attempts WHERE task_id=t.task_id)
+                WHERE t.project_id=? AND t.status IN ('running','dispatched','blocked','cancelling')
+            """, (self.project_id,))]
+
+    def record_executor_exit(self, attempt, pid):
+        """Settle only the still-current attempt whose native receipt was lost."""
+        with self.configuration_guard():
+            active = self.latest_attempt(attempt["task_id"])
+            task = self.get_task(attempt["task_id"])
+            if (not active or active["attempt_id"] != attempt["attempt_id"]
+                    or task["status"] != attempt["task_status"]
+                    or active["runtime_json"] != attempt["runtime_json"]):
+                return
+            runtime = json.loads(active["runtime_json"] or "{}")
+            if runtime.get("dispatch_state") in {"sending", "unknown"}:
+                return
+            status = "cancelled" if task["status"] == "cancelling" else "failed"
+            runtime.update(probe_exit_pid=pid, drained=False, failure_reason="executor_exited_without_receipt")
+            now = utcnow()
+            self._conn.execute("UPDATE attempts SET status=?,runtime_json=?,updated_at=? WHERE attempt_id=?",
+                               (status, dumps(runtime), now, active["attempt_id"]))
+            self._conn.execute("UPDATE tasks SET status=?,blocked_reason=?,dispatch_claim=NULL,updated_at=? WHERE task_id=?",
+                               (status, runtime["failure_reason"], now, task["task_id"]))
+
     def list_edges(self) -> list[dict]:
         with self._lock:
             return self._edges_unlocked()

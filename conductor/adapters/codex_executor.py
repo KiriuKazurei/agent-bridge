@@ -12,10 +12,12 @@ import os
 from pathlib import Path
 import re
 import shutil
+import socket
 import subprocess
 import threading
 import time
 
+from conductor.cli_supervisor import supervised_command
 from conductor.adapters.base import WorkerHandle
 from conductor.codex_models import discover_codex_models
 from conductor.errors import ConductorError
@@ -435,7 +437,7 @@ class CodexExecutorAdapter:
         creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) if os.name == "nt" else 0
         try:
             proc = subprocess.Popen(
-                cmd,
+                supervised_command(self.root / f"{handle.name}.cancel", cmd),
                 cwd=handle.cwd,
                 stdin=subprocess.PIPE,
                 stdout=stdout_file,
@@ -457,6 +459,7 @@ class CodexExecutorAdapter:
                 "status": "working",
                 "mode": "cli",
                 "pid": proc.pid,
+                "process_host": socket.gethostname(),
                 "model": model,
                 "provider": provider,
                 "reasoning_effort": effort,
@@ -478,8 +481,8 @@ class CodexExecutorAdapter:
                 with self._lock:
                     self._procs.pop(handle.name, None)
             current = self._read_state(handle.name)
-            if current.get("status") == "cancelled":
-                current.update(drained=True, exit_code=code, updated_at=time.time())
+            if current.get("status") == "cancelled" or (self.root / f"{handle.name}.stopped").exists():
+                current.update(status="cancelled", drained=True, exit_code=code, updated_at=time.time())
                 _atomic_write_json(state_path, current)
                 return
             status = "completed" if code == 0 else "failed"
@@ -522,6 +525,10 @@ class CodexExecutorAdapter:
         state = self._read_state(handle.name)
         if state.get("attempt_id") != handle.name:
             return "unknown"
+        if (self.root / f"{handle.name}.stopped").is_file():
+            return "cancelled"
+        if state.get("mode") == "mailbox" and not state.get("claimed_by") and (self.root / f"{handle.name}.cancel").is_file():
+            return "cancelled"
         value = state.get("status", "unknown")
         if value == "completed":
             return "idle" if state.get("drained", True) else "working"
@@ -532,23 +539,7 @@ class CodexExecutorAdapter:
         return "unknown"
 
     def cancel(self, handle: WorkerHandle) -> None:
-        state = self._read_state(handle.name)
-        if state.get("mode") == "mailbox":
-            (self.root / f"{handle.name}.cancel").touch(exist_ok=True)
-        with self._lock:
-            proc = self._procs.get(handle.name)
-        if proc is not None and proc.poll() is None:
-            try:
-                proc.terminate()
-            except OSError:
-                pass
-        state.update(
-            attempt_id=handle.name,
-            status="cancelled",
-            drained=proc is None or proc.poll() is not None,
-            updated_at=time.time(),
-        )
-        _atomic_write_json(self._state_path(handle.name), state)
+        (self.root / f"{handle.name}.cancel").touch(exist_ok=True)
 
     def details(self, handle: WorkerHandle) -> dict:
         state = self._read_state(handle.name)

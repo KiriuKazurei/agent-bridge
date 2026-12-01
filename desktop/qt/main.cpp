@@ -821,6 +821,18 @@ public:
             if (row >= 0) title->setText(navigation->item(row)->data(Qt::UserRole).toString());
         });
         workbench->taskSelected = [this](const QString &id) { selectedTask = id; loadTask(id); };
+        workbench->stopRequested = [this](const QString &task, const QString &attempt) {
+            const auto project = currentProject;
+            request("POST", "/api/tasks/stop", {{"project", project}, {"task_id", task}, {"attempt_id", attempt}},
+                [this, project](const QJsonObject &result) {
+                    if (project != currentProject) return;
+                    if (result.contains("error"))
+                        notify("停止失败 · " + result.value("message").toString(result.value("error").toString()), "error");
+                    else
+                        notify(result.value("status") == "cancelled" ? "任务已停止" : "已请求停止，等待执行器退出");
+                    refresh(true);
+                });
+        };
         workbench->transcriptRequested = [this]() { loadTranscript(); };
         connect(refreshButton, &QPushButton::clicked, this, [this]() { reloadNote.clear(); refresh(true); });
         connect(reloadButton, &QPushButton::clicked, this, [this]() { reloadService(); });

@@ -441,6 +441,8 @@ def main(argv=None):
                 print(f"observer: {exc}", flush=True)
 
     observer = threading.Thread(target=observe, daemon=True)
+    gateway.agent_probe.desktop = args.desktop
+    gateway.agent_probe.start()
     observer.start()
     print(f"http://127.0.0.1:{server.server_port}/#token={token}", flush=True)
     if args.desktop:
@@ -449,6 +451,7 @@ def main(argv=None):
         server.serve_forever()
     finally:
         stop.set()
+        gateway.agent_probe.close()
         server.state_hub.close()
         observer.join(timeout=3)
         server.bridge.remove_discovery()

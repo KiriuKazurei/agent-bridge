@@ -272,6 +272,32 @@ def test_global_mode_does_not_silently_override_restricted_access():
     assert b"--project" in result.stderr
 
 
+def test_stdio_project_probe_runs_while_client_is_silent(project):
+    import time
+    client = McpClient(mcp_process(project))
+    try:
+        client.request("initialize")
+        _, identity = client.tool("conductor_connect")
+        report_path = project / ".conductor/connections/agent-probe.json"
+        first = None
+        deadline = time.monotonic() + 25
+        while time.monotonic() < deadline:
+            if report_path.is_file():
+                stamp = json.loads(report_path.read_bytes())["checked_at"]
+                if first is None:
+                    first = stamp
+                elif stamp > first:
+                    break
+            time.sleep(0.1)
+        else:
+            raise AssertionError("no second periodic observation without MCP calls")
+        result, report = client.tool("conductor_agent_probe")
+        assert not result["isError"] and not report["stale"]
+        assert identity["brain_id"] in report["controllers"]
+    finally:
+        client.close()
+
+
 def test_stdio_reassesses_historical_rejection_without_dispatching_a_new_model(project):
     import time
     from tests.conftest import requirement, task
@@ -470,7 +496,10 @@ def test_restart_recovers_from_failed_startup_and_dead_worker_without_replaying(
         os.kill(pid, signal.SIGTERM)
         result, error = client.tool("conductor_status")
         assert result["isError"] and error["error"] == "worker_unavailable"
+        from conductor.config import patch_config
+        patch_config(config, {"codex_default_model": "new-after-exit"})
         assert not client.tool("conductor_restart", {"request_id": "after-crash"})[0]["isError"]
+        assert client.tool("conductor_describe")[1]["codex_route"]["default_model"] == "new-after-exit"
         graph = client.tool("conductor_graph_get")[1]
         assert len(graph["tasks"]) == 3 and graph["ready"] == ["t1"]
         import sqlite3

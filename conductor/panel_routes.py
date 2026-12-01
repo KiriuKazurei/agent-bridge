@@ -23,6 +23,7 @@ from conductor.workbench import build_workbench
 
 
 HUMAN_POST_ROUTES = frozenset({
+    "/api/tasks/stop",
     "/api/approvals/decide",
     "/api/runtime/restart",
     "/api/runtime/reload",
@@ -162,6 +163,8 @@ def handle_unlocked_get(gateway, path: str, qs: dict[str, list[str]]) -> tuple[i
     if path == "/api/diagnostics":
         return 200, collect_diagnostics(gateway)
     if path == "/api/codex/models":
+        from conductor.config import load_or_create_config
+        config = load_or_create_config(gateway.ledger.root / "config.toml")
         include_hidden = qs.get("include_hidden", ["0"])[0].lower() in {"1", "true", "yes"}
         fetch_remote = qs.get("fetch_remote", ["0"])[0].lower() in {"1", "true", "yes"}
         provider_filter = qs.get("provider", [""])[0].strip()
@@ -169,9 +172,9 @@ def handle_unlocked_get(gateway, path: str, qs: dict[str, list[str]]) -> tuple[i
             include_hidden=include_hidden,
             fetch_remote=fetch_remote,
             provider_filter=provider_filter,
-            config=gateway.config,
+            config=config,
         )
-        payload["config_revision"] = gateway.config.revision
+        payload["config_revision"] = config.revision
         return 200, payload
     if path == "/api/sessions":
         result = discover_sessions(gateway.context.project_path, all_projects=qs.get("scope") == ["all"])
@@ -207,6 +210,21 @@ def handle_unlocked_post(gateway, route: str, data: dict[str, Any]) -> tuple[int
 
 
 def handle_locked_post(gateway, route: str, data: dict[str, Any]) -> dict[str, Any] | None:
+    if route == "/api/tasks/stop":
+        if set(data) != {"task_id", "attempt_id", "project"} or not all(isinstance(v, str) and v for v in data.values()):
+            raise ValueError("expected project, task_id and attempt_id")
+        if Path(data["project"]).resolve() != gateway.context.project_path:
+            raise ConductorError("project_changed", "当前项目已切换")
+        def current(task):
+            attempt = gateway.ledger.latest_attempt(data["task_id"])
+            if not task or not attempt or attempt["attempt_id"] != data["attempt_id"]:
+                raise ConductorError("stale_attempt", "所选尝试已变化，请刷新任务")
+            if task["status"] not in {"dispatched", "running", "blocked", "cancelling", "cancelled"}:
+                raise ConductorError("task_finished", "该尝试已经结束")
+        task = gateway.ledger.request_cancel(data["task_id"], current)
+        if task["status"] == "cancelling":
+            task = gateway._sync(task)
+        return {"task_id": task["task_id"], "status": task["status"]}
     if route == "/api/plugins/manage":
         if set(data) != {"profile", "action"} or not isinstance(data["profile"], str):
             raise ValueError("expected profile and action")
@@ -239,15 +257,7 @@ def handle_locked_post(gateway, route: str, data: dict[str, Any]) -> dict[str, A
                 if not isinstance(data[key], str):
                     raise ValueError(f"{key} must be a string")
                 values[cfg_key] = data[key].strip()
-        from conductor.config import load_or_create_config, patch_config
-
-        path = gateway.ledger.root / "config.toml"
-        with gateway.ledger.configuration_guard():
-            gateway._assert_quiescent()
-            if values:
-                patch_config(path, values)
-            fresh = load_or_create_config(path)
-            gateway.config.__dict__.update(fresh.__dict__)
+        gateway.save_codex_route(values)
         return {
             "saved": True,
             "config_revision": gateway.config.revision,
