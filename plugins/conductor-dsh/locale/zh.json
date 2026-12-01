@@ -1,6 +1,0 @@
-{
-  "meta": {
-    "title": "Conductor 桥接",
-    "description": "把当前 DSH profile 绑定到本机 Conductor 项目：原生执行与审批、模型目录，以及 DSH 自有 Conductor MCP 连接的生命周期。"
-  }
-}

@@ -21,6 +21,5 @@ if ($Deploy) {
     New-Item -ItemType Directory -Force -Path $Licenses | Out-Null
     Copy-Item -LiteralPath (Join-Path $Root 'desktop\qt\icons\LICENSE') -Destination (Join-Path $Licenses 'ant-design-icons.txt')
     Copy-Item -LiteralPath (Join-Path $Root 'desktop\qt\icons\brands\LICENSE-lobehub') -Destination (Join-Path $Licenses 'lobehub-icons.txt')
-    Copy-Item -LiteralPath (Join-Path $Root 'desktop\qt\icons\brands\LICENSE-dsh') -Destination (Join-Path $Licenses 'dsh-icon.txt')
 }
 if ($Deploy) { Write-Output (Join-Path $App 'ConductorDesktop.exe') } else { Write-Output (Join-Path $Build 'ConductorDesktop.exe') }

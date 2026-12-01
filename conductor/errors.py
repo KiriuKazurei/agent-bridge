@@ -1,11 +1,14 @@
-"""Conductor error type shared by the ledger, adapters, and MCP boundary."""
+"""Minimal structured error type for Agent Bridge."""
+
+from __future__ import annotations
 
 
-class ConductorError(Exception):
+class BridgeError(Exception):
     def __init__(self, code: str, message: str):
         super().__init__(message)
         self.code = code
         self.message = message
 
-    def to_dict(self) -> dict:
-        return {"error": self.code, "message": self.message}
+
+# Backwards-compatible alias
+ConductorError = BridgeError

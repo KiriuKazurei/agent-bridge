@@ -1,8 +1,8 @@
 [project]
 name = "agent-bridge"
-version = "0.2.2"
-description = "Conductor: cross-harness task DAG, dispatch, and acceptance ledger on top of Herdr."
-readme = "docs/ARCHITECTURE.md"
+version = "2.0.0"
+description = "Agent Bridge: lean cross-agent task routing, dual-mode CLI/MCP execution, and active probing."
+readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
 dependencies = []
@@ -17,9 +17,6 @@ conductor-panel = "conductor.panel:main"
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
-markers = [
-  "herdr: live Herdr/DSH checks; skipped unless CONDUCTOR_HERDR_LIVE=1",
-]
 
 [build-system]
 requires = ["setuptools>=68"]
@@ -27,11 +24,3 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
 include = ["conductor*"]
-
-[tool.setuptools.package-data]
-conductor = ["schemas/*.json", "web/*.html", "validation/*.ps1"]
-
-[tool.setuptools.data-files]
-"share/conductor/conductor-dsh" = ["plugins/conductor-dsh/package.json", "plugins/conductor-dsh/README.md", "plugins/conductor-dsh/client.js", "plugins/conductor-dsh/approval-client.mjs", "plugins/conductor-dsh/cordis.patch.yml", "plugins/conductor-dsh/icon.svg", "plugins/conductor-dsh/manifest.json", "plugins/conductor-dsh/installation-manifest.example.json"]
-"share/conductor/conductor-dsh/src" = ["plugins/conductor-dsh/src/*.js"]
-"share/conductor/conductor-dsh/locale" = ["plugins/conductor-dsh/locale/*.json"]

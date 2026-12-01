@@ -93,7 +93,7 @@ inline QString chooseProjectDialog(QWidget *parent = nullptr) {
     title->setObjectName("taskHeading");
     layout->addWidget(title);
 
-    auto *subtitle = new QLabel("Conductor 将在所选目录下读写 .conductor 账本并同步 MCP / DSH 会话状态。");
+    auto *subtitle = new QLabel("Agent Bridge 将在所选目录下读写 .conductor/bridge.db 并采集任务与探针状态。");
     subtitle->setObjectName("muted");
     subtitle->setWordWrap(true);
     layout->addWidget(subtitle);

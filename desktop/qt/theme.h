@@ -95,6 +95,17 @@ inline void apply(QApplication &app) {
       QPushButton:disabled { color:#767676; border-color:#303030; background:$surface; }
       QPushButton#primary:enabled { background:#1668dc; border-color:#1668dc; color:white; }
       QPushButton#primary:hover { background:#1677ff; }
+      QPushButton#danger:enabled { background:#a61d24; border-color:#cf1322; color:white; }
+      QPushButton#danger:hover { background:#cf1322; border-color:#ff4d4f; }
+      QPushButton#danger:pressed { background:#820014; }
+      QPushButton#compactBtn { padding:0px 12px; font-size:12px; min-height:28px; }
+      QPushButton#compactDanger { padding:0px 12px; font-size:12px; min-height:28px; }
+      QPushButton#compactDanger:enabled { background:#a61d24; border-color:#cf1322; color:white; }
+      QPushButton#compactDanger:hover { background:#cf1322; }
+      QPlainTextEdit#consoleLog { background:#0d0f12; border:1px solid #2b2f36; font-family:"Cascadia Mono","Consolas","Courier New",monospace; font-size:13px; padding:10px; }
+      QTableWidget { background:$surface; border:1px solid #2c2c2c; border-radius:8px; gridline-color:#262626; alternate-background-color:#181818; }
+      QTableWidget::item { padding:6px 8px; }
+      QTableWidget::item:selected { background:$selected; color:$text; }
       QPushButton:focus, QToolButton:focus, QLineEdit:focus, QPlainTextEdit:focus, QComboBox:focus { border-color:$primary; }
       QToolButton#railToggle { background:transparent; border:1px solid transparent; border-radius:8px; padding:8px; }
       QToolButton#railToggle:hover { background:$selected; border-color:$border; }

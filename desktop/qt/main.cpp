@@ -1,21 +1,18 @@
 #include <QtWidgets>
 #include <QtConcurrent>
 #include <QDesktopServices>
-#include <QSvgRenderer>
 #include <functional>
 #include <memory>
-#include "workbench.h"
+
 #include "theme.h"
 #include "windowchrome.h"
-#include "migrationview.h"
-#include "connectionview.h"
-#include "routingview.h"
-#include "pluginview.h"
+#include "elidedlabel.h"
 #include "launcher.h"
 #include "toast.h"
-#include "overviewviews.h"
-#include "diagnosticsview.h"
-#include "approvalview.h"
+#include "tasksview.h"
+#include "progressview.h"
+#include "routingview.h"
+#include "mcpdeployview.h"
 
 extern "C" {
 void *bridge_open(const char *, const char *, const char *, char **);
@@ -30,925 +27,580 @@ void bridge_close(void *);
 using Runtime = std::shared_ptr<void>;
 
 class Window : public ChromeWindow {
-    static constexpr int PageWorkbench = 0, PageMigration = 1, PageRequirements = 2, PageDependencies = 3,
-                         PageApprovals = 4, PageSettings = 5, PageConnections = 6, PagePlugins = 7, PageRouting = 8;
+    static constexpr int PageTasks = 0;
+    static constexpr int PageProgress = 1;
+    static constexpr int PageRouting = 2;
+    static constexpr int PageMcp = 3;
+
     Runtime runtime;
     QString currentProject;
-    QListWidget *navigation = new QListWidget;
+    QString smokeOutput;
+    bool smokeCaptured = false;
+
     QWidget *rail = new QWidget;
-    QLabel *brand = new QLabel("CONDUCTOR");
-    QLabel *subtitle = new QLabel("Agent Bridge / " + QCoreApplication::applicationVersion());
-    QLabel *railFooter = new QLabel("Multi-Agent Bridge\n多端协同 · 独立验收");
+    QListWidget *navigation = new QListWidget;
+    QLabel *brand = new QLabel("AGENT BRIDGE");
+    QLabel *subtitle = new QLabel("v" + QCoreApplication::applicationVersion());
     QToolButton *railToggle = new QToolButton;
     bool railCollapsed = false;
+
     QStackedWidget *pages = new QStackedWidget;
+    TasksView *tasksView = new TasksView;
+    ProgressView *progressView = new ProgressView;
+    RoutingView *routingView = new RoutingView;
+    McpDeployView *mcpView = new McpDeployView;
+
     QToolButton *projectSwitcher = new QToolButton;
     QMenu *projectMenu = new QMenu;
+    ElidedLabel *projectPathHint = new ElidedLabel;
+    QLabel *statusDot = new QLabel;
+    QLabel *connectionLabel = new QLabel("连接中…");
+    QPushButton *restartBtn = new QPushButton("重启服务");
     QFrame *crashBanner = new QFrame;
     QLabel *crashMessage = new QLabel;
-    QPushButton *crashRecoverBtn = new QPushButton("立即重新连接");
-    QLabel *summary = new QLabel("正在连接项目…");
-    QLabel *connection = new QLabel("连接中");
-    QLabel *statusDot = new QLabel;
     ToastOverlay *toast = nullptr;
-    Workbench *workbench = new Workbench;
-    MigrationView *migration = new MigrationView;
-    RequirementsView *requirementsView = new RequirementsView;
-    DependenciesView *dependenciesView = new DependenciesView;
-    ApprovalView *approvalView = new ApprovalView;
-    ConnectionView *connections = new ConnectionView;
-    RoutingView *routing = new RoutingView;
-    DiagnosticsView *diagnosticsView = new DiagnosticsView;
-    PluginView *plugins = new PluginView;
-    QString smokeTransferSource;
-    QStringList smokeTranscript;
-    QPushButton *reloadButton = new QPushButton("一键重启");
-    bool reloadMcp = false;
-    QString reloadNote;
+
     QJsonObject currentState;
-    qint64 lastStateVersion = 0;
-    QString selectedTask, loadingTask, smokeOutput;
-    quint64 detailRequestId = 0;
-    bool loadingTranscript = false;
-    bool loading = false, deciding = false, captured = false;
-    bool inspectingSmoke = false;
-    bool restarting = false, switchingProject = false;
-    bool smokeRestart = false, restartTestStarted = false, restartSmokeRecorded = false;
-    bool smokeReload = false, reloadTestStarted = false, reloadSmokeRecorded = false;
-    int outstanding = 0;
-    QJsonObject restartReceipt, restartBefore;
-    QString restartSelection;
+    bool loadingState = false;
+    bool loadingLogs = false;
+    bool restarting = false;
+    bool switchingProject = false;
+    quint64 generation = 0;
 
     void notify(const QString &msg, const QString &tone = "info") {
         if (toast) toast->showMessage(msg, tone);
     }
 
-    QJsonObject restartSnapshot() const {
-        QJsonObject result;
-        for (const auto &value : currentState.value("graph").toObject().value("tasks").toArray()) {
-            const auto task = value.toObject();
-            result.insert(task.value("task_id").toString(), QJsonObject{
-                {"status", task.value("status")},
-                {"rework_count", task.value("rework_count")},
-                {"infra_retry_count", task.value("infra_retry_count")},
-            });
-        }
-        return result;
+    void request(const QByteArray &method, const QByteArray &path, const QJsonObject &body,
+                 std::function<void(const QJsonObject &)> done) {
+        const auto handle = runtime;
+        const quint64 gen = generation;
+        const QByteArray payload = body.isEmpty() ? QByteArray("{}") : QJsonDocument(body).toJson(QJsonDocument::Compact);
+        auto *watcher = new QFutureWatcher<QByteArray>(this);
+        connect(watcher, &QFutureWatcher<QByteArray>::finished, this, [this, watcher, done, gen] {
+            const auto raw = watcher->result();
+            watcher->deleteLater();
+            if (gen != generation) return;
+            const auto obj = QJsonDocument::fromJson(raw).object();
+            if (obj.value("error").toString() == "backend_exited") {
+                crashMessage->setText(obj.value("message").toString("后端服务已退出"));
+                crashBanner->show();
+                setStatusIndicator(false, "后端已退出");
+            }
+            if (done) done(obj);
+        });
+        watcher->setFuture(QtConcurrent::run([handle, method, path, payload]() {
+            char *res = bridge_request(handle.get(), method.constData(), path.constData(), payload.constData());
+            const QByteArray out(res);
+            bridge_free(res);
+            return out;
+        }));
     }
 
-    static QString mcpReloadNote(const QJsonObject &signal) {
-        const auto mcp = signal.value("mcp").toObject();
-        if (signal.contains("error"))
-            return "桌面服务已重启，MCP 重载失败 · " + signal.value("message").toString(signal.value("error").toString());
-        const bool agyUpdated = mcp.value("antigravity").toObject().value("updated").toBool();
-        const bool cursorUpdated = mcp.value("cursor").toObject().value("updated").toBool();
-        const bool codexUpdated = mcp.value("codex").toObject().value("updated").toBool();
-        if (!agyUpdated && !cursorUpdated && !codexUpdated)
-            return "Conductor 已重启；未找到已注册的 Antigravity、Cursor 或 Codex MCP";
-        QStringList parts;
-        if (agyUpdated) parts << "已更新 Antigravity 的 MCP 配置";
-        if (cursorUpdated) parts << "已请求 Cursor 重新加载 MCP";
-        if (codexUpdated) parts << "已更新 Codex 的 MCP 配置";
-        return "Conductor 已重启，" + parts.join("，");
+    void setStatusIndicator(bool ok, const QString &text) {
+        statusDot->setStyleSheet(QString("background:%1; border-radius:4px;").arg(ok ? Theme::success : Theme::danger));
+        connectionLabel->setText(text);
     }
 
     void updateProjectMenu() {
         projectMenu->clear();
         const QString name = QFileInfo(currentProject).fileName();
         projectSwitcher->setText(name.isEmpty() ? currentProject : name);
-        projectSwitcher->setToolTip("当前项目：" + currentProject + "\n点击切换最近项目或打开新工作区 (Ctrl+Shift+O)");
+        projectPathHint->setText(currentProject);
+        projectPathHint->setToolTip(currentProject);
         const auto recent = Launcher::recentProjects();
-        if (!recent.isEmpty()) {
-            for (const auto &path : recent) {
-                const QString label = QFileInfo(path).fileName() + "  —  " + path;
-                auto *act = projectMenu->addAction(label);
-                act->setCheckable(true);
-                act->setChecked(QDir::cleanPath(path).compare(QDir::cleanPath(currentProject), Qt::CaseInsensitive) == 0);
-                connect(act, &QAction::triggered, this, [this, path]() { switchProject(path); });
-            }
-            projectMenu->addSeparator();
+        for (const auto &path : recent) {
+            auto *act = projectMenu->addAction(QFileInfo(path).fileName() + "  —  " + path);
+            act->setCheckable(true);
+            act->setChecked(QDir::cleanPath(path).compare(QDir::cleanPath(currentProject), Qt::CaseInsensitive) == 0);
+            connect(act, &QAction::triggered, this, [this, path] { switchProject(path); });
         }
-        auto *browseAct = projectMenu->addAction("打开其他项目目录…  (Ctrl+Shift+O)");
-        connect(browseAct, &QAction::triggered, this, [this]() { chooseAndSwitchProject(); });
-        auto *openFolderAct = projectMenu->addAction("在资源管理器中打开当前目录");
-        connect(openFolderAct, &QAction::triggered, this, [this]() {
+        if (!recent.isEmpty()) projectMenu->addSeparator();
+        auto *browse = projectMenu->addAction("打开其他项目目录… (Ctrl+Shift+O)");
+        connect(browse, &QAction::triggered, this, [this] { chooseProject(); });
+        auto *openDir = projectMenu->addAction("在资源管理器中打开当前目录");
+        connect(openDir, &QAction::triggered, this, [this] {
             QDesktopServices::openUrl(QUrl::fromLocalFile(currentProject));
         });
     }
 
-    void chooseAndSwitchProject() {
-        if (restarting || switchingProject || deciding) return;
-        const QString target = QFileDialog::getExistingDirectory(this, "选择要切换的项目工作区", currentProject);
-        if (!target.isEmpty()) switchProject(target);
+    void chooseProject() {
+        if (restarting || switchingProject) return;
+        const QString dir = QFileDialog::getExistingDirectory(this, "选择项目工作区", currentProject);
+        if (!dir.isEmpty()) switchProject(dir);
     }
 
-    void switchProject(const QString &targetPath) {
-        const QString normalized = QDir::cleanPath(QDir(targetPath).absolutePath());
+    void switchProject(const QString &target) {
+        const QString normalized = QDir::cleanPath(QDir(target).absolutePath());
         if (normalized.isEmpty() || normalized.compare(QDir::cleanPath(currentProject), Qt::CaseInsensitive) == 0) return;
-        if (restarting || switchingProject || deciding) return;
+        if (restarting || switchingProject) return;
         switchingProject = true;
+        ++generation;
         projectSwitcher->setEnabled(false);
-        connection->setText("正在切换项目…");
+        setStatusIndicator(false, "正在切换项目…");
+
+        const auto handle = runtime;
+        const QByteArray utf8 = normalized.toUtf8();
         auto *watcher = new QFutureWatcher<QByteArray>(this);
-        connect(watcher, &QFutureWatcher<QByteArray>::finished, this, [this, watcher, normalized]() {
-            const auto result = QJsonDocument::fromJson(watcher->result()).object();
+        connect(watcher, &QFutureWatcher<QByteArray>::finished, this, [this, watcher, normalized] {
+            const auto res = QJsonDocument::fromJson(watcher->result()).object();
             watcher->deleteLater();
             switchingProject = false;
             projectSwitcher->setEnabled(true);
-            if (!result.value("switched").toBool()) {
-                const QString err = result.value("message").toString(result.value("error").toString("切换失败"));
-                notify("切换项目失败：" + err, "danger");
-                refresh(true);
+            if (!res.value("switched").toBool()) {
+                notify("切换项目失败：" + res.value("message").toString("未知错误"), "danger");
+                refreshState(true);
                 return;
             }
             currentProject = normalized;
-            ++detailRequestId;
-            loadingTask.clear();
-            workbench->setBridgeState({}, {});
-            workbench->setState({});
-            Launcher::recordRecentProject(currentProject);
-            lastStateVersion = 0;
-            selectedTask.clear();
+            if (smokeOutput.isEmpty()) Launcher::recordRecentProject(currentProject);
             crashBanner->hide();
             updateProjectMenu();
             notify("已切换到项目：" + QFileInfo(currentProject).fileName(), "success");
-            refresh(true);
+            refreshState(true);
         });
-        const auto handle = runtime;
-        const QByteArray targetUtf8 = normalized.toUtf8();
-        watcher->setFuture(QtConcurrent::run([handle, targetUtf8]() {
-            char *value = bridge_switch_project(handle.get(), targetUtf8.constData());
-            const QByteArray result(value);
-            bridge_free(value);
-            return result;
+        watcher->setFuture(QtConcurrent::run([handle, utf8]() {
+            char *res = bridge_switch_project(handle.get(), utf8.constData());
+            const QByteArray out(res);
+            bridge_free(res);
+            return out;
         }));
     }
 
-    void restartWhenIdle() {
-        if (outstanding || deciding) {
-            QTimer::singleShot(50, this, [this]() { restartWhenIdle(); });
-            return;
-        }
-        const auto requestId = QUuid::createUuid().toString(QUuid::WithoutBraces);
-        const bool reloadHosts = reloadMcp;
-        const QByteArray route = reloadHosts ? "/api/runtime/reload" : "/api/runtime/restart";
-        request("POST", route, {{"request_id", requestId}}, [this, requestId, reloadHosts, route](const QJsonObject &signal) {
-            auto *watcher = new QFutureWatcher<QByteArray>(this);
-            connect(watcher, &QFutureWatcher<QByteArray>::finished, this, [this, watcher, signal, requestId, reloadHosts, route]() {
-                const auto result = QJsonDocument::fromJson(watcher->result()).object();
-                watcher->deleteLater();
-                restarting = false;
-                reloadMcp = false;
-                diagnosticsView->restartButton()->setEnabled(true);
-                diagnosticsView->restartButton()->setText("重启 Conductor 服务");
-                reloadButton->setEnabled(true);
-                reloadButton->setText("一键重启");
-                if (!result.value("restarted").toBool()) {
-                    const QString prefix = reloadHosts ? "一键重启失败，可重试 · " : "重启失败，可重试 · ";
-                    const QString msg = prefix + result.value("message").toString(result.value("error").toString());
-                    diagnosticsView->restartStatusLabel()->setText(msg);
-                    connection->setText(msg);
-                    notify(msg, "danger");
-                    approvalView->renderDetail(deciding, restarting);
-                    return;
-                }
-                crashBanner->hide();
-                lastStateVersion = 0;
-                restartReceipt = result;
-                auto applyReload = [this](const QJsonObject &payload) {
-                    reloadNote = mcpReloadNote(payload);
-                    diagnosticsView->restartStatusLabel()->setText(reloadNote);
-                    notify(reloadNote, payload.contains("error") ? "warning" : "success");
-                };
-                if (reloadHosts && !signal.contains("error")) {
-                    applyReload(signal);
-                } else if (!reloadHosts) {
-                    diagnosticsView->restartStatusLabel()->setText("服务已重启，正在恢复连接…");
-                    notify("Conductor 桌面服务已重启", "success");
-                }
-                if (signal.contains("error")) {
-                    request("POST", route, {{"request_id", requestId}}, [this, reloadHosts, applyReload](const QJsonObject &retry) {
-                        if (reloadHosts) applyReload(retry);
-                        else if (retry.contains("error"))
-                            diagnosticsView->restartStatusLabel()->setText("桌面服务已重启，MCP 更新请求失败 · " + retry.value("error").toString());
-                        refresh(true);
-                    });
-                } else {
-                    refresh(true);
-                }
-            });
-            const auto handle = runtime;
-            watcher->setFuture(QtConcurrent::run([handle]() {
-                char *value = bridge_restart(handle.get());
-                const QByteArray result(value);
-                bridge_free(value);
-                return result;
-            }));
-        });
-    }
-
-    void restartService() {
-        if (restarting || deciding) return;
-        reloadMcp = false;
-        reloadNote.clear();
+    void restartBackend() {
+        if (restarting || switchingProject) return;
         restarting = true;
-        diagnosticsView->restartButton()->setEnabled(false);
-        diagnosticsView->restartButton()->setText("正在重启…");
-        reloadButton->setEnabled(false);
-        diagnosticsView->restartStatusLabel()->setText("等待当前界面请求完成，然后重新连接服务…");
-        connection->setText("服务重启中…");
-        approvalView->renderDetail(deciding, restarting);
-        restartWhenIdle();
-    }
-
-    void reloadService() {
-        if (restarting || deciding) return;
-        reloadMcp = true;
-        restarting = true;
-        diagnosticsView->restartButton()->setEnabled(false);
-        reloadButton->setEnabled(false);
-        reloadButton->setText("正在重启…");
-        diagnosticsView->restartStatusLabel()->setText("正在重启 Conductor，并请求重新加载 MCP…");
-        connection->setText("正在重启并重载 MCP…");
-        approvalView->renderDetail(deciding, restarting);
-        restartWhenIdle();
-    }
-
-    QIcon railIcon(const QString &name) const { return Theme::icon(name); }
-
-    QJsonObject inspectIcons() const {
-        bool complete = true, sized = true;
-        QJsonArray samples;
-        for (const auto &name : {"appstore", "api", "cluster", "profile", "apartment", "safety-certificate", "setting", "menu-fold", "menu-unfold", "swap", "clock-circle", "check-circle"}) {
-            const auto icon = railIcon(name);
-            for (const qreal dpi : {1.0, 1.25, 1.5, 2.0}) {
-                const auto pixmap = icon.pixmap(QSize(Theme::navigationIconSize, Theme::navigationIconSize), dpi);
-                const auto bitmap = pixmap.toImage();
-                QRect ink;
-                for (int y = 0; y < bitmap.height(); ++y)
-                    for (int x = 0; x < bitmap.width(); ++x)
-                        if (bitmap.pixelColor(x, y).alpha() >= 192) ink |= QRect(x, y, 1, 1);
-                const bool inside = !ink.isEmpty() && ink.left() > 0 && ink.top() > 0
-                    && ink.right() < bitmap.width() - 1 && ink.bottom() < bitmap.height() - 1;
-                const QSizeF logical = pixmap.deviceIndependentSize();
-                sized &= qAbs(logical.width() - Theme::navigationIconSize) < 0.01 && qAbs(logical.height() - Theme::navigationIconSize) < 0.01;
-                complete &= inside;
-                samples.append(QJsonObject{{"icon", name}, {"dpr", dpi}, {"pixels", bitmap.width()}, {"unclipped", inside}});
-            }
-        }
-        return {{"logical_size", Theme::navigationIconSize}, {"window_dpr", devicePixelRatioF()},
-                {"unclipped", complete}, {"sizes_consistent", sized}, {"samples", samples}};
-    }
-
-    void toggleNavigation(bool persist = true) {
-        railCollapsed = !railCollapsed;
-        rail->setFixedWidth(railCollapsed ? 64 : 176);
-        brand->setText(railCollapsed ? "C" : "CONDUCTOR");
-        subtitle->setVisible(!railCollapsed);
-        railFooter->setVisible(!railCollapsed);
-        for (int i = 0; i < navigation->count(); ++i) {
-            auto *item = navigation->item(i);
-            item->setText(railCollapsed ? QString() : item->data(Qt::UserRole).toString());
-        }
-        railToggle->setChecked(!railCollapsed);
-        railToggle->setText(railCollapsed ? QString() : "收起导航");
-        railToggle->setIcon(railIcon(railCollapsed ? "menu-unfold" : "menu-fold"));
-        railToggle->setToolButtonStyle(railCollapsed ? Qt::ToolButtonIconOnly : Qt::ToolButtonTextBesideIcon);
-        railToggle->setAccessibleName(railCollapsed ? "展开导航" : "收起导航");
-        railToggle->setToolTip(railToggle->accessibleName() + " · Ctrl+B");
-        if (persist) Launcher::preferences().setValue("ui/railCollapsed", railCollapsed);
-    }
-
-    void request(const QByteArray &method, const QByteArray &path, const QJsonObject &body,
-                 std::function<void(QJsonObject)> done) {
-        ++outstanding;
+        restartBtn->setEnabled(false);
+        restartBtn->setText("重启中…");
+        const auto handle = runtime;
         auto *watcher = new QFutureWatcher<QByteArray>(this);
-        connect(watcher, &QFutureWatcher<QByteArray>::finished, this, [this, watcher, done]() {
-            --outstanding;
-            const auto raw = watcher->result();
+        connect(watcher, &QFutureWatcher<QByteArray>::finished, this, [this, watcher] {
+            const auto res = QJsonDocument::fromJson(watcher->result()).object();
             watcher->deleteLater();
-            QJsonParseError error;
-            const auto doc = QJsonDocument::fromJson(raw, &error);
-            done(error.error == QJsonParseError::NoError && doc.isObject()
-                 ? doc.object()
-                 : QJsonObject{{"error", "invalid_response"}, {"message", QString::fromUtf8(raw.left(300))}});
-        });
-        const auto handle = runtime;
-        watcher->setFuture(QtConcurrent::run([handle, method, path, body]() {
-            const auto json = body.isEmpty() && method == "GET" ? QByteArray() : QJsonDocument(body).toJson(QJsonDocument::Compact);
-            char *value = bridge_request(handle.get(), method.constData(), path.constData(), json.constData());
-            const QByteArray result(value);
-            bridge_free(value);
-            return result;
-        }));
-    }
-
-    void refresh(bool force = false) {
-        if (loading || restarting || switchingProject || inspectingSmoke) return;
-        loading = true;
-        const bool canShortCircuit = !force && lastStateVersion > 0 && smokeOutput.isEmpty();
-        const QByteArray route = canShortCircuit
-            ? QByteArray("/api/state?since_version=") + QByteArray::number(lastStateVersion)
-            : QByteArray("/api/state");
-        request("GET", route, {}, [this](const QJsonObject &state) {
-            loading = false;
-            if (inspectingSmoke) return;
-            if (state.contains("error")) {
-                const auto errCode = state.value("error").toString();
-                const auto reason = state.value("message").toString(errCode);
-                statusDot->setStyleSheet("background:#ff7875; border-radius:4px;");
-                connection->setText("连接异常 · " + reason);
-                connections->unavailable(reason);
-                workbench->setBridgeState({}, {});
-                routing->unavailable();
-                if (errCode == "backend_exited") {
-                    crashMessage->setText(reason + "（日志：" + state.value("log_path").toString() + "）");
-                    crashBanner->show();
-                }
+            restarting = false;
+            restartBtn->setEnabled(true);
+            restartBtn->setText("重启服务");
+            if (!res.value("restarted").toBool()) {
+                notify("重启失败：" + res.value("message").toString(), "danger");
                 return;
             }
             crashBanner->hide();
-            statusDot->setStyleSheet("background:#95de64; border-radius:4px;");
-            const auto clock = QTime::currentTime().toString("HH:mm:ss");
-            connections->updateState(state.value("connections").toObject());
-            workbench->setBridgeState(
-                (state.value("unchanged").toBool() ? currentState : state).value("bridge").toObject(),
-                state.value("connections").toObject());
-            if (state.value("unchanged").toBool()) {
-                routing->setState(currentState.value("workbench").toObject().value("routing").toObject());
-                connection->setText(reloadNote.isEmpty() ? "已连接  ·  " + clock : reloadNote + "  ·  " + clock);
+            notify("后端服务已重启", "success");
+            refreshState(true);
+        });
+        watcher->setFuture(QtConcurrent::run([handle]() {
+            char *res = bridge_restart(handle.get());
+            const QByteArray out(res);
+            bridge_free(res);
+            return out;
+        }));
+    }
+
+    void refreshState(bool force = false) {
+        if ((loadingState && !force) || restarting || switchingProject) return;
+        loadingState = true;
+        request("GET", "/api/state", {}, [this](const QJsonObject &state) {
+            loadingState = false;
+            if (state.contains("error")) {
+                setStatusIndicator(false, "连接异常");
                 return;
             }
-            lastStateVersion = static_cast<qint64>(state.value("state_version").toDouble(0));
+            crashBanner->hide();
             currentState = state;
-            connections->setProjectRoutes(state.value("codex").toObject());
-            routing->setState(state.value("workbench").toObject().value("routing").toObject());
-            connection->setText(reloadNote.isEmpty() ? "已连接  ·  " + clock : reloadNote + "  ·  " + clock);
-            if (reloadNote.isEmpty() && !restartReceipt.isEmpty())
-                diagnosticsView->restartStatusLabel()->setText("重启完成 · 已恢复连接与任务记录");
-            const auto graph = state.value("graph").toObject();
-            const auto taskItems = graph.value("tasks").toArray();
-            int active = 0, attention = 0, accepted = 0, pending = 0, cancelled = 0;
-            for (const auto &t : taskItems) {
-                const auto s = t.toObject().value("status").toString();
-                if (QStringList{"running", "dispatched", "cancelling"}.contains(s)) ++active;
-                if (QStringList{"blocked", "failed", "completed", "in_review", "rework"}.contains(s)) ++attention;
-                if (s == "accepted") ++accepted;
-                if (s == "cancelled") ++cancelled;
-            }
-            const auto approvalItems = state.value("approvals").toArray();
-            for (const auto &a : approvalItems) if (a.toObject().value("status") == "pending") ++pending;
-            summary->setText(QString("%1 任务 · %2 执行中 · %3 需关注 · %4 验收 · %5 取消 · %6 审批")
-                .arg(taskItems.size()).arg(active).arg(attention).arg(accepted).arg(cancelled).arg(pending));
-            const QString approvalLabel = QString("审批收件箱%1").arg(pending ? QString(" · %1").arg(pending) : "");
-            navigation->item(PageApprovals)->setData(Qt::UserRole, approvalLabel);
-            navigation->item(PageApprovals)->setData(Qt::AccessibleTextRole, approvalLabel);
-            navigation->item(PageApprovals)->setToolTip(approvalLabel);
-            if (!railCollapsed) navigation->item(PageApprovals)->setText(approvalLabel);
-            workbench->setState(state);
-            requirementsView->setRequirements(graph.value("requirements").toArray());
-            dependenciesView->setGraph(taskItems, graph.value("edges").toArray());
-            approvalView->updateItems(approvalItems, deciding, restarting);
-            diagnosticsView->updateState(state);
-            diagnosticsView->restartButton()->setEnabled(!deciding && !restarting);
-            reloadButton->setEnabled(!deciding && !restarting);
+            const auto tasks = state.value("tasks").toArray();
+            const auto probe = state.value("probe").toObject();
+            const auto routes = state.value("routes").toObject();
+            const auto defaults = state.value("defaults").toObject();
+            const auto mcp = state.value("mcp").toObject();
 
-            if (smokeRestart && !restartTestStarted) {
-                restartTestStarted = true;
-                restartBefore = restartSnapshot();
-                restartSelection = workbench->selectedTaskId();
-                QTimer::singleShot(100, this, [this]() { diagnosticsView->restartButton()->click(); });
+            const int active = probe.value("summary").toObject().value("active_tasks").toInt();
+            const int pid = state.value("service").toObject().value("pid").toInt();
+            setStatusIndicator(true, QString("在线 · PID %1 · 活跃任务 %2").arg(pid).arg(active));
+
+            tasksView->setState(tasks, probe);
+            progressView->setTasks(tasks, probe);
+            routingView->setState(routes, probe, defaults);
+            mcpView->setState(mcp);
+
+            if (pages->currentIndex() == PageProgress && !progressView->activeTaskId().isEmpty()) {
+                refreshLogs(progressView->activeTaskId());
+            }
+            if (!smokeOutput.isEmpty() && !smokeCaptured) {
+                smokeCaptured = true;
+                QTimer::singleShot(400, this, [this] { captureSmokeScreens(); });
+            }
+        });
+    }
+
+    void refreshLogs(const QString &taskId) {
+        if (taskId.isEmpty() || loadingLogs || restarting || switchingProject) return;
+        loadingLogs = true;
+        const QByteArray route = "/api/task/logs?id=" + QUrl::toPercentEncoding(taskId) + "&tail=400";
+        request("GET", route, {}, [this](const QJsonObject &payload) {
+            loadingLogs = false;
+            if (!payload.contains("error")) {
+                progressView->setLogs(payload);
+            }
+        });
+    }
+
+    void openTaskProgress(const QString &taskId) {
+        progressView->selectTask(taskId);
+        navigation->setCurrentRow(PageProgress);
+        refreshLogs(taskId);
+    }
+
+    void cancelTask(const QString &taskId) {
+        request("POST", "/api/tasks/cancel", {{"task_id", taskId}}, [this, taskId](const QJsonObject &res) {
+            if (res.contains("error")) {
+                notify("中止失败：" + res.value("message").toString(), "danger");
                 return;
             }
-            if (smokeRestart && restartReceipt.isEmpty()) return;
-            if (smokeRestart && !restartReceipt.isEmpty() && !restartSmokeRecorded) {
-                restartSmokeRecorded = true;
-                auto receipt = restartReceipt;
-                receipt.insert("tasks_preserved", restartBefore == restartSnapshot());
-                receipt.insert("selection_preserved", restartSelection == workbench->selectedTaskId());
-                receipt.insert("new_backend", receipt.value("pid") != receipt.value("previous_pid"));
-                receipt.insert("backend_pid_matches_service", receipt.value("pid") == state.value("service").toObject().value("pid"));
-                QDir().mkpath(smokeOutput);
-                QFile result(smokeOutput + "/restart.json");
-                result.open(QIODevice::WriteOnly);
-                result.write(QJsonDocument(receipt).toJson());
-                const int previousPage = navigation->currentRow();
-                navigation->setCurrentRow(PageSettings);
-                QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
-                grab().save(smokeOutput + "/restart-settings.png");
-                navigation->setCurrentRow(previousPage);
-            }
-            if (smokeReload && !reloadTestStarted) {
-                reloadTestStarted = true;
-                QTimer::singleShot(100, this, [this]() { reloadButton->click(); });
+            notify("已中止任务 " + taskId, "warning");
+            refreshState(true);
+            if (pages->currentIndex() == PageProgress) refreshLogs(taskId);
+        });
+    }
+
+    void rerunTask(const QString &taskId) {
+        request("POST", "/api/tasks/rerun", {{"task_id", taskId}}, [this](const QJsonObject &res) {
+            if (res.contains("error")) {
+                notify("重跑失败：" + res.value("message").toString(), "danger");
                 return;
             }
-            if (smokeReload && reloadNote.isEmpty()) return;
-            if (smokeReload && !reloadSmokeRecorded) {
-                reloadSmokeRecorded = true;
-                QDir().mkpath(smokeOutput);
-                QFile result(smokeOutput + "/reload.json");
-                result.open(QIODevice::WriteOnly);
-                result.write(QJsonDocument(QJsonObject{
-                    {"note", reloadNote}, {"restarted", restartReceipt.value("restarted")},
-                    {"pid", restartReceipt.value("pid")}, {"previous_pid", restartReceipt.value("previous_pid")},
-                }).toJson());
-                grab().save(smokeOutput + "/reload.png");
-            }
-            if (smokeTranscript.size() == 2 && !captured && workbench->taskCount() > 0) {
-                captured = true;
-                workbench->openTask(smokeTranscript[0]);
-                workbench->inspectTranscript(smokeTranscript[1]);
-            } else if (smokeTranscript.isEmpty() && !smokeOutput.isEmpty() && !captured) {
-                captured = true;
-                QTimer::singleShot(300, this, [this]() {
-                    QScopedValueRollback<bool> inspection(inspectingSmoke, true);
-                    QDir().mkpath(smokeOutput);
-                    grab().save(smokeOutput + "/tasks.png");
-                    auto checks = workbench->inspectInteractions();
-                    const auto hierarchy = workbench->inspectHierarchy(smokeOutput);
-                    QFile hierarchyResult(smokeOutput + "/hierarchy.json");
-                    hierarchyResult.open(QIODevice::WriteOnly);
-                    hierarchyResult.write(QJsonDocument(hierarchy).toJson());
-                    const auto iconChecks = inspectIcons();
-                    checks.insert("navigation_icons_ok", iconChecks.value("unclipped").toBool() && iconChecks.value("sizes_consistent").toBool());
-                    QFile iconsResult(smokeOutput + "/icons.json");
-                    iconsResult.open(QIODevice::WriteOnly);
-                    iconsResult.write(QJsonDocument(iconChecks).toJson());
-                    railToggle->click();
-                    QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
-                    const bool collapsed = railCollapsed && rail->width() == 64 && navigation->item(PageApprovals)->text().isEmpty();
-                    navigation->setCurrentRow(1);
-                    const bool navigable = pages->currentIndex() == 1;
-                    navigation->setCurrentRow(0);
-                    grab().save(smokeOutput + "/navigation-collapsed.png");
-                    workbench->toggleAgents();
-                    QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
-                    grab().save(smokeOutput + "/both-collapsed.png");
-                    workbench->toggleAgents();
-                    railToggle->click();
-                    QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
-                    checks.insert("navigation_collapse_ok", collapsed && navigable && !railCollapsed && rail->width() == 176 && !navigation->item(PageApprovals)->text().isEmpty());
-                    QFile workbenchResult(smokeOutput + "/workbench.json");
-                    workbenchResult.open(QIODevice::WriteOnly);
-                    workbenchResult.write(QJsonDocument(checks).toJson());
-                    grab().save(smokeOutput + "/workbench.png");
-                    navigation->setCurrentRow(PageApprovals);
-                    if (approvalView->tableWidget()->topLevelItemCount())
-                        approvalView->tableWidget()->setCurrentItem(approvalView->tableWidget()->topLevelItem(0));
-                    QTimer::singleShot(250, this, [this]() {
-                        grab().save(smokeOutput + "/approvals.png");
-                        QFile file(smokeOutput + "/result.json");
-                        file.open(QIODevice::WriteOnly);
-                        file.write(QJsonDocument(QJsonObject{
-                            {"visible", isVisible()}, {"state_loaded", true},
-                            {"task_count", workbench->taskCount()},
-                            {"approval_count", approvalView->tableWidget()->topLevelItemCount()},
-                            {"width", width()}, {"height", height()}, {"qt_version", qVersion()},
-                            {"font_family", QFontInfo(font()).family()},
-                            {"allow_enabled", approvalView->allowButton()->isEnabled()},
-                        }).toJson());
-                        inspectChrome([this](const QJsonObject &checks) {
-                            QFile chromeResult(smokeOutput + "/chrome.json");
-                            chromeResult.open(QIODevice::WriteOnly);
-                            chromeResult.write(QJsonDocument(checks).toJson());
-                            navigation->setCurrentRow(0);
-                            QTimer::singleShot(100, this, [this]() {
-                                grab().save(smokeOutput + "/chrome-restored.png");
-                                navigation->setCurrentRow(PageRouting);
-                                grab().save(smokeOutput + "/routing.png");
-                                navigation->setCurrentRow(PageConnections);
-                                connections->runSmoke([this](const QJsonObject &result) {
-                                    QFile file(smokeOutput + "/connections.json");
-                                    file.open(QIODevice::WriteOnly);
-                                    auto checks = result;
-                                    checks.insert("mcp_management_in_agent_page", pages->currentWidget() == connections
-                                        && navigation->findItems("MCP 管理", Qt::MatchExactly).isEmpty());
-                                    file.write(QJsonDocument(checks).toJson());
-                                    QTimer::singleShot(100, this, [this]() {
-                                        const int previous = navigation->currentRow();
-                                        navigation->setCurrentRow(PageConnections);
-                                        grab().save(smokeOutput + "/connections.png");
-                                        navigation->setCurrentRow(previous);
-                                        if (smokeTransferSource.isEmpty()) {
-                                            navigation->setCurrentRow(PagePlugins);
-                                            QTimer::singleShot(400, this, [this]() { grab().save(smokeOutput + "/plugins.png"); });
-                                        }
-                                        if (!smokeTransferSource.isEmpty()) {
-                                            navigation->setCurrentRow(PageMigration);
-                                            migration->runSmoke(smokeTransferSource, [this](const QJsonObject &result) {
-                                                QFile file(smokeOutput + "/migration.json");
-                                                file.open(QIODevice::WriteOnly);
-                                                file.write(QJsonDocument(result).toJson());
-                                                QTimer::singleShot(100, this, [this]() { grab().save(smokeOutput + "/migration.png"); });
-                                            });
-                                        }
-                                    });
-                                });
-                            });
-                        });
-                    });
-                });
-            }
+            const QString newId = res.value("task").toObject().value("task_id").toString();
+            notify("已重新拉起任务 " + newId, "success");
+            refreshState(true);
+            if (!newId.isEmpty()) openTaskProgress(newId);
         });
     }
 
-    void loadTask(const QString &id) {
-        if (id.isEmpty() || id == loadingTask || restarting || switchingProject) return;
-        const auto requestId = ++detailRequestId;
-        loadingTask = id;
-        request("GET", "/api/task?id=" + QUrl::toPercentEncoding(id), {}, [this, id, requestId](const QJsonObject &value) {
-            if (requestId != detailRequestId) return;
-            loadingTask.clear();
-            if (selectedTask == id && !switchingProject && !restarting) {
-                workbench->setTaskDetail(value);
-                if (smokeTranscript.size() == 2 && smokeTranscript[0] == id)
-                    workbench->inspectTranscript(smokeTranscript[1]);
+    void deleteTask(const QString &taskId) {
+        request("POST", "/api/tasks/delete", {{"task_id", taskId}}, [this](const QJsonObject &res) {
+            if (res.contains("error")) {
+                notify("删除失败：" + res.value("message").toString(), "danger");
+                return;
             }
+            notify("已移除任务记录", "info");
+            refreshState(true);
         });
     }
 
-    void loadTranscript() {
-        const auto task = workbench->selectedTaskId();
-        const auto attempt = workbench->visibleTranscriptAttempt();
-        if (task.isEmpty() || attempt.isEmpty() || loadingTranscript || switchingProject || restarting) return;
-        loadingTranscript = true;
-        const auto project = currentProject;
-        request("GET", "/api/task/transcript?id=" + QUrl::toPercentEncoding(task)
-            + "&attempt=" + QUrl::toPercentEncoding(attempt), {}, [this, project](const QJsonObject &value) {
-            loadingTranscript = false;
-            if (project != currentProject || switchingProject || restarting) return;
-            workbench->setTranscript(value);
-            if (smokeTranscript.size() != 2 || value.value("attempt_id").toString() != smokeTranscript[1]
-                    || workbench->visibleTranscriptAttempt() != smokeTranscript[1]) return;
-            QSet<QString> kinds;
-            for (const auto &message : value.value("messages").toArray()) kinds.insert(message.toObject().value("kind").toString());
-            const auto phase = kinds.contains("final") ? "final" : kinds.contains("intermediate") ? "intermediate" :
-                kinds.contains("dispatch") ? "dispatch" : QString();
-            if (phase.isEmpty()) return;
-            QDir().mkpath(smokeOutput);
-            const auto path = smokeOutput + "/" + phase;
-            QFile evidence(path + ".json");
-            if (evidence.open(QIODevice::WriteOnly | QIODevice::NewOnly)) {
-                evidence.write(QJsonDocument(value).toJson());
-                grab().save(path + ".png");
-            }
-        });
+    void toggleRail() {
+        railCollapsed = !railCollapsed;
+        rail->setFixedWidth(railCollapsed ? 62 : 200);
+        brand->setVisible(!railCollapsed);
+        subtitle->setVisible(!railCollapsed);
+        railToggle->setIcon(Theme::icon(railCollapsed ? "menu-unfold" : "menu-fold"));
+        const QStringList names{"任务列表", "执行进度", "转发路由", "一键部署 MCP"};
+        for (int i = 0; i < navigation->count(); ++i) {
+            navigation->item(i)->setText(railCollapsed ? QString() : names.at(i));
+            navigation->item(i)->setToolTip(names.at(i));
+        }
     }
 
-    void decide(const QString &outcome) {
-        if (restarting || switchingProject) return;
-        const auto item = approvalView->selectedRequest();
-        if (item.value("status") != "pending" || deciding) return;
-        QMessageBox confirm(QMessageBox::Question, "确认本次审批",
-                            outcome == "allowed-once" ? "仅允许这一次操作？" : "拒绝这一次操作？",
-                            QMessageBox::Yes | QMessageBox::No, this);
-        confirm.setInformativeText("工具：" + item.value("tool_name").toString()
-            + "\n任务：" + item.value("task_id").toString()
-            + "\n原因：" + item.value("reason").toString());
-        confirm.setDetailedText(QString::fromUtf8(QJsonDocument(item.value("action").toObject()).toJson(QJsonDocument::Indented)));
-        confirm.setDefaultButton(QMessageBox::No);
-        if (confirm.exec() != QMessageBox::Yes) return;
-        deciding = true;
-        approvalView->renderDetail(deciding, restarting);
-        request("POST", "/api/approvals/decide",
-            {{"approval_id", item.value("approval_id")}, {"fingerprint", item.value("fingerprint")}, {"outcome", outcome}},
-            [this, outcome](const QJsonObject &result) {
-                deciding = false;
-                if (result.contains("error")) {
-                    const QString err = result.value("message").toString(result.value("error").toString());
-                    QMessageBox::warning(this, "审批未提交", err);
-                } else {
-                    notify(outcome == "allowed-once" ? "已提交允许决定，等待原生回执" : "已拒绝本次权限请求", "success");
-                }
-                refresh(true);
-            });
+    void captureSmokeScreens() {
+        QDir().mkpath(smokeOutput);
+        const QList<QPair<int, QString>> shots{
+            {PageTasks, "tasks.png"},
+            {PageProgress, "progress.png"},
+            {PageRouting, "routing.png"},
+            {PageMcp, "mcp.png"},
+        };
+        for (const auto &entry : shots) {
+            navigation->setCurrentRow(entry.first);
+            QApplication::processEvents();
+            grab().save(smokeOutput + "/" + entry.second);
+        }
+        navigation->setCurrentRow(PageTasks);
     }
 
 protected:
     void resizeEvent(QResizeEvent *event) override {
         ChromeWindow::resizeEvent(event);
-        if (toast) toast->reposition();
-    }
-
-    void closeEvent(QCloseEvent *event) override {
-        if (smokeOutput.isEmpty()) {
-            auto settings = Launcher::preferences();
-            settings.setValue("ui/geometry", saveGeometry());
-        }
-        ChromeWindow::closeEvent(event);
+        if (toast && toast->isVisible()) toast->reposition();
     }
 
 public:
-    Window(Runtime handle, const QString &projectPath, const QString &smoke,
-           bool restartSmoke = false, bool reloadSmoke = false, const QString &transferSource = {})
-        : runtime(std::move(handle)), currentProject(projectPath), smokeOutput(smoke),
-          smokeRestart(restartSmoke), smokeReload(reloadSmoke) {
-        smokeTransferSource = transferSource;
-        if (!smokeOutput.isEmpty())
-            smokeTranscript = qEnvironmentVariable("CONDUCTOR_SMOKE_TRANSCRIPT").split('/', Qt::SkipEmptyParts);
-        setWindowTitle("Conductor · Agent Bridge");
-        setMinimumSize(960, 640);
-        const auto available = QGuiApplication::primaryScreen()->availableGeometry().size();
-        resize(qMin(1500, available.width() - 60), qMin(940, available.height() - 60));
-        if (smokeOutput.isEmpty()) {
-            const QByteArray savedGeo = Launcher::preferences().value("ui/geometry").toByteArray();
-            if (!savedGeo.isEmpty()) restoreGeometry(savedGeo);
-        }
-        setFont(QFont("Microsoft YaHei UI", 10));
+    Window(Runtime rt, const QString &project, const QString &smokeDir)
+        : runtime(std::move(rt)), currentProject(project), smokeOutput(smokeDir) {
+        setWindowTitle("Agent Bridge");
+        resize(1240, 800);
+        setMinimumSize(860, 580);
 
         auto *root = new QWidget;
         root->setObjectName("root");
-        auto *layout = new QHBoxLayout(root);
-        layout->setContentsMargins(12, 12, 12, 12);
-        layout->setSpacing(0);
+        setCentralWidget(root);
 
+        auto *outer = new QVBoxLayout(root);
+        outer->setContentsMargins(10, 0, 10, 10);
+        outer->setSpacing(8);
+
+        // Custom frameless title bar
+        auto *captionTitle = new QLabel("Agent Bridge");
+        captionTitle->setObjectName("pageTitle");
+        outer->addWidget(createCaptionBar(captionTitle));
+
+        // Crash recovery banner (hidden by default)
+        crashBanner->setObjectName("bannerWarning");
+        auto *crashLay = new QHBoxLayout(crashBanner);
+        crashLay->setContentsMargins(12, 8, 12, 8);
+        auto *recoverBtn = new QPushButton("重新连接");
+        recoverBtn->setObjectName("primary");
+        crashLay->addWidget(crashMessage, 1);
+        crashLay->addWidget(recoverBtn);
+        crashBanner->hide();
+        outer->addWidget(crashBanner);
+        connect(recoverBtn, &QPushButton::clicked, this, [this] { restartBackend(); });
+
+        // Main body: Left Rail + Content Stack
+        auto *body = new QHBoxLayout;
+        body->setSpacing(12);
+
+        // Left navigation rail
         rail->setObjectName("rail");
-        rail->setFixedWidth(176);
+        rail->setFixedWidth(200);
         auto *railLayout = new QVBoxLayout(rail);
-        railLayout->setContentsMargins(10, 12, 10, 10);
-        brand->setObjectName("brand");
-        brand->setAlignment(Qt::AlignCenter);
-        railLayout->addWidget(brand);
-        addTitleDragWidget(brand);
-        subtitle->setObjectName("muted");
-        subtitle->setAlignment(Qt::AlignCenter);
-        railLayout->addWidget(subtitle);
-        addTitleDragWidget(subtitle);
+        railLayout->setContentsMargins(10, 12, 10, 12);
+        railLayout->setSpacing(6);
 
-        navigation->addItems({"工作台", "会话迁移", "需求追踪", "依赖关系", "审批收件箱", "运行与设置", "Agent 接入", "插件管理", "转发路由"});
-        const QString icons[]{"appstore", "swap", "profile", "apartment", "safety-certificate", "setting", "api", "cluster", "swap"};
-        for (int i = 0; i < navigation->count(); ++i) {
-            auto *item = navigation->item(i);
-            item->setSizeHint(QSize(44, 46));
-            item->setData(Qt::UserRole, item->text());
-            item->setData(Qt::AccessibleTextRole, item->text());
-            item->setToolTip(item->text() + QString(" · Ctrl+%1").arg(i == PageRouting ? 0 : i + 1));
-            item->setIcon(railIcon(icons[i]));
-        }
-        navigation->setIconSize(QSize(Theme::navigationIconSize, Theme::navigationIconSize));
-        navigation->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        auto *brandRow = new QHBoxLayout;
+        auto *brandCol = new QVBoxLayout;
+        brandCol->setSpacing(1);
+        brand->setObjectName("brand");
+        subtitle->setObjectName("muted");
+        brandCol->addWidget(brand);
+        brandCol->addWidget(subtitle);
+        railToggle->setObjectName("railToggle");
+        railToggle->setIcon(Theme::icon("menu-fold"));
+        railToggle->setToolTip("折叠 / 展开导航栏");
+        brandRow->addLayout(brandCol, 1);
+        brandRow->addWidget(railToggle);
+        railLayout->addLayout(brandRow);
+
         navigation->setObjectName("navigation");
+        navigation->setIconSize(QSize(16, 16));
+        const QList<QPair<QString, QString>> navItems{
+            {"任务列表", "profile"},
+            {"执行进度", "clock-circle"},
+            {"转发路由", "swap"},
+            {"一键部署 MCP", "api"},
+        };
+        for (const auto &item : navItems) {
+            auto *row = new QListWidgetItem(Theme::icon(item.second), item.first);
+            row->setSizeHint(QSize(0, 40));
+            navigation->addItem(row);
+        }
+        navigation->setCurrentRow(PageTasks);
         railLayout->addWidget(navigation, 1);
 
-        railFooter->setObjectName("muted");
-        railFooter->setWordWrap(true);
-        railLayout->addWidget(railFooter);
+        railLayout->addWidget(restartBtn);
+        body->addWidget(rail);
 
-        railToggle->setObjectName("railToggle");
-        railToggle->setText("收起导航");
-        railToggle->setIcon(railIcon("menu-fold"));
-        railToggle->setIconSize(navigation->iconSize());
-        railToggle->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
-        railToggle->setMinimumHeight(36);
-        railToggle->setCheckable(true);
-        railToggle->setChecked(true);
-        railToggle->setAccessibleName("收起导航");
-        railToggle->setToolTip("收起导航 · Ctrl+B");
-        railLayout->addWidget(railToggle);
-        connect(railToggle, &QToolButton::clicked, this, [this]() { toggleNavigation(smokeOutput.isEmpty()); });
-        layout->addWidget(rail);
+        // Right workspace area: Top bar + Stacked 4 views
+        auto *rightPane = new QWidget;
+        auto *rightLayout = new QVBoxLayout(rightPane);
+        rightLayout->setContentsMargins(0, 0, 0, 0);
+        rightLayout->setSpacing(8);
 
-        auto *content = new QWidget;
-        auto *contentLayout = new QVBoxLayout(content);
-        contentLayout->setContentsMargins(20, 8, 4, 0);
-        contentLayout->setSpacing(6);
-
-        auto *title = new QLabel("任务工作台");
-        title->setObjectName("pageTitle");
-        contentLayout->addWidget(createCaptionBar(title));
-
-        // Top project switcher bar
-        auto *projectRow = new QHBoxLayout;
-        projectRow->setContentsMargins(0, 0, 0, 2);
-        projectRow->setSpacing(8);
+        auto *topStrip = new QHBoxLayout;
+        topStrip->setSpacing(10);
         projectSwitcher->setObjectName("projectSwitcher");
         projectSwitcher->setPopupMode(QToolButton::InstantPopup);
         projectSwitcher->setMenu(projectMenu);
-        projectSwitcher->setMinimumHeight(30);
-        projectSwitcher->setAccessibleName("切换项目工作区");
-        auto *projectPathHint = new ElidedLabel;
         projectPathHint->setObjectName("muted");
-        projectPathHint->setTextInteractionFlags(Qt::TextSelectableByMouse);
-        projectPathHint->setText(currentProject);
-        projectRow->addWidget(projectSwitcher, 0);
-        projectRow->addWidget(projectPathHint, 1);
-        contentLayout->addLayout(projectRow);
-        updateProjectMenu();
-
-        // Crash / disconnect recovery banner
-        crashBanner->setObjectName("bannerWarning");
-        auto *crashLayout = new QHBoxLayout(crashBanner);
-        crashLayout->setContentsMargins(12, 8, 12, 8);
-        crashLayout->setSpacing(10);
-        crashMessage->setWordWrap(true);
-        crashRecoverBtn->setObjectName("primary");
-        crashRecoverBtn->setMinimumHeight(30);
-        crashLayout->addWidget(crashMessage, 1);
-        crashLayout->addWidget(crashRecoverBtn, 0);
-        crashBanner->hide();
-        contentLayout->addWidget(crashBanner);
-        connect(crashRecoverBtn, &QPushButton::clicked, this, [this]() { restartService(); });
-
-        auto reqFn = [this](QByteArray method, QByteArray route, QJsonObject body, std::function<void(QJsonObject)> done) {
-            request(method, route, body, done);
-        };
-        auto notifyFn = [this](QString msg, QString tone) { notify(msg, tone); };
-
-        migration->request = reqFn;
-        connections->request = reqFn;
-        routing->refreshRequested = [this]() { refresh(true); };
-        diagnosticsView->request = reqFn;
-        diagnosticsView->notify = notifyFn;
-        diagnosticsView->restartRequested = [this]() { restartService(); };
-        plugins->request = reqFn;
-        plugins->notify = notifyFn;
-        approvalView->decisionRequested = [this](QString outcome) { decide(outcome); };
-        workbench->navigateRequested = [this](int pageIndex) { navigation->setCurrentRow(pageIndex); };
-        dependenciesView->openTaskRequested = [this](QString taskId) {
-            navigation->setCurrentRow(PageWorkbench);
-            workbench->openTask(taskId);
-            notify("已定位到任务：" + taskId, "info");
-        };
-
-        routing->taskRequested = dependenciesView->openTaskRequested;
-        auto *settingsTabs = new QTabWidget;
-        settingsTabs->addTab(diagnosticsView, "运行与诊断");
-
-        pages->addWidget(workbench);
-        pages->addWidget(migration);
-        pages->addWidget(requirementsView);
-        pages->addWidget(dependenciesView);
-        pages->addWidget(approvalView);
-        pages->addWidget(settingsTabs);
-        pages->addWidget(connections);
-        pages->addWidget(plugins);
-        pages->addWidget(routing);
-        contentLayout->addWidget(pages, 1);
-
-        // Compact single-line bottom telemetry bar
-        auto *bottom = new QHBoxLayout;
-        bottom->setContentsMargins(0, 4, 0, 2);
-        bottom->setSpacing(10);
         statusDot->setFixedSize(8, 8);
-        statusDot->setStyleSheet("background:#ffd666; border-radius:4px;");
-        summary->setObjectName("summary");
-        summary->setWordWrap(false);
-        connection->setObjectName("muted");
-        connection->setWordWrap(false);
-        bottom->addWidget(statusDot, 0, Qt::AlignVCenter);
-        bottom->addWidget(summary, 1);
-        bottom->addWidget(connection, 0);
-        reloadButton->setObjectName("reloadMcp");
-        reloadButton->setMinimumHeight(34);
-        reloadButton->setAccessibleName("一键重启 Conductor 并重载 MCP");
-        reloadButton->setToolTip("重启桌面服务，并让 Antigravity / Cursor / Codex 重新拉起 Conductor MCP");
-        auto *refreshButton = new QPushButton("刷新");
-        refreshButton->setMinimumHeight(34);
-        refreshButton->setToolTip("强制刷新当前状态 · Ctrl+R / F5");
-        bottom->addWidget(reloadButton);
-        bottom->addWidget(refreshButton);
-        contentLayout->addLayout(bottom);
+        connectionLabel->setObjectName("muted");
+        topStrip->addWidget(projectSwitcher);
+        topStrip->addWidget(projectPathHint, 1);
+        topStrip->addWidget(statusDot);
+        topStrip->addWidget(connectionLabel);
+        rightLayout->addLayout(topStrip);
 
-        layout->addWidget(content, 1);
-        setCentralWidget(root);
+        pages->addWidget(tasksView);
+        pages->addWidget(progressView);
+        pages->addWidget(routingView);
+        pages->addWidget(mcpView);
+        rightLayout->addWidget(pages, 1);
 
-        toast = new ToastOverlay(this);
+        body->addWidget(rightPane, 1);
+        outer->addLayout(body, 1);
+
+        toast = new ToastOverlay(root);
+        updateProjectMenu();
+        setStatusIndicator(false, "正在连接…");
 
         // Navigation & shortcuts
-        connect(navigation, &QListWidget::currentRowChanged, pages, &QStackedWidget::setCurrentIndex);
-        connect(navigation, &QListWidget::currentRowChanged, this, [this, title](int row) {
-            if (row >= 0) title->setText(navigation->item(row)->data(Qt::UserRole).toString());
+        connect(navigation, &QListWidget::currentRowChanged, this, [this](int idx) {
+            if (idx < 0 || idx >= pages->count()) return;
+            pages->setCurrentIndex(idx);
+            if (idx == PageProgress && !progressView->activeTaskId().isEmpty()) {
+                refreshLogs(progressView->activeTaskId());
+            } else if (idx == PageRouting && !routingView->hasLoadedModels()) {
+                routingView->fetchModelsRequested(routingView->selectedConfigHost());
+            }
         });
-        workbench->taskSelected = [this](const QString &id) { selectedTask = id; loadTask(id); };
-        workbench->stopRequested = [this](const QString &task, const QString &attempt) {
-            const auto project = currentProject;
-            request("POST", "/api/tasks/stop", {{"project", project}, {"task_id", task}, {"attempt_id", attempt}},
-                [this, project](const QJsonObject &result) {
-                    if (project != currentProject) return;
-                    if (result.contains("error"))
-                        notify("停止失败 · " + result.value("message").toString(result.value("error").toString()), "error");
-                    else
-                        notify(result.value("status") == "cancelled" ? "任务已停止" : "已请求停止，等待执行器退出");
-                    refresh(true);
-                });
-        };
-        workbench->transcriptRequested = [this]() { loadTranscript(); };
-        connect(refreshButton, &QPushButton::clicked, this, [this]() { reloadNote.clear(); refresh(true); });
-        connect(reloadButton, &QPushButton::clicked, this, [this]() { reloadService(); });
+        connect(railToggle, &QToolButton::clicked, this, [this] { toggleRail(); });
+        connect(restartBtn, &QPushButton::clicked, this, [this] { restartBackend(); });
+        auto *openShortcut = new QShortcut(QKeySequence("Ctrl+Shift+O"), this);
+        connect(openShortcut, &QShortcut::activated, this, [this] { chooseProject(); });
 
-        connect(new QShortcut(QKeySequence("Ctrl+B"), this), &QShortcut::activated, this, [this]() { toggleNavigation(smokeOutput.isEmpty()); });
-        connect(new QShortcut(QKeySequence("Ctrl+R"), this), &QShortcut::activated, this, [this]() { reloadNote.clear(); refresh(true); });
-        connect(new QShortcut(QKeySequence(Qt::Key_F5), this), &QShortcut::activated, this, [this]() { reloadNote.clear(); refresh(true); });
-        connect(new QShortcut(QKeySequence("Ctrl+Shift+O"), this), &QShortcut::activated, this, [this]() { chooseAndSwitchProject(); });
-        connect(new QShortcut(QKeySequence("Ctrl+K"), this), &QShortcut::activated, this, [this]() {
-            const int idx = pages->currentIndex();
-            if (idx == PageWorkbench) workbench->focusSearch();
-            else if (idx == PageRequirements) requirementsView->focusSearch();
-            else if (idx == PageDependencies) dependenciesView->focusSearch();
-        });
-        for (int i = 0; i < navigation->count(); ++i) {
-            connect(new QShortcut(QKeySequence(QString("Ctrl+%1").arg(i == PageRouting ? 0 : i + 1)), this), &QShortcut::activated, this, [this, i]() {
-                navigation->setCurrentRow(i);
+        // Wire view callbacks
+        tasksView->openProgressRequested = [this](const QString &id) { openTaskProgress(id); };
+        tasksView->cancelRequested = [this](const QString &id) { cancelTask(id); };
+        tasksView->rerunRequested = [this](const QString &id) { rerunTask(id); };
+        tasksView->deleteRequested = [this](const QString &id) { deleteTask(id); };
+        tasksView->refreshRequested = [this] { refreshState(true); };
+        tasksView->probeRefreshRequested = [this] {
+            request("POST", "/api/probe/refresh", {}, [this](const QJsonObject &res) {
+                if (res.contains("error")) notify("探针采样失败", "danger");
+                else notify("探针已完成最新采样", "success");
+                refreshState(true);
             });
-        }
+        };
 
-        connect(new QShortcut(QKeySequence("Ctrl+9"), this), &QShortcut::activated, this, [this]() {
-            navigation->setCurrentRow(PageConnections);
+        progressView->taskSelected = [this](const QString &id) { refreshLogs(id); };
+        progressView->cancelRequested = [this](const QString &id) { cancelTask(id); };
+        progressView->rerunRequested = [this](const QString &id) { rerunTask(id); };
+        progressView->refreshLogsRequested = [this] { refreshLogs(progressView->activeTaskId()); };
+
+        routingView->openProgressRequested = [this](const QString &id) { openTaskProgress(id); };
+        routingView->cancelRequested = [this](const QString &id) { cancelTask(id); };
+        routingView->refreshRequested = [this] { refreshState(true); };
+        routingView->fetchModelsRequested = [this](const QString &host) {
+            routingView->setFetchBusy(true);
+            const QByteArray route = "/api/models?host=" + QUrl::toPercentEncoding(host);
+            request("GET", route, {}, [this, host](const QJsonObject &res) {
+                routingView->setFetchBusy(false);
+                if (res.contains("error")) {
+                    notify("获取模型失败：" + res.value("message").toString(), "danger");
+                    return;
+                }
+                routingView->setModelsPayload(res);
+                const int count = res.value("by_host").toObject().value(host).toObject().value("models").toArray().size();
+                notify(QString("已获取 %1 的 %2 个可用模型").arg(host).arg(count), "success");
+            });
+        };
+        routingView->saveDefaultRequested = [this](const QJsonObject &cfg) {
+            request("POST", "/api/routing/defaults", cfg, [this, cfg](const QJsonObject &res) {
+                if (res.contains("error")) {
+                    notify("保存默认模型失败：" + res.value("message").toString(), "danger");
+                    return;
+                }
+                if (res.contains("defaults")) routingView->setDefaults(res.value("defaults").toObject());
+                const QString m = cfg.value("model").toString();
+                notify(QString("已指定 %1 默认模型：%2").arg(cfg.value("host").toString(), m.isEmpty() ? QString("自动") : m), "success");
+            });
+        };
+
+        mcpView->refreshRequested = [this] { refreshState(true); };
+        mcpView->installRequested = [this](const QString &host) {
+            mcpView->setHostBusy(host, true, "部署中");
+            request("POST", "/api/mcp/install", {{"host", host}}, [this, host](const QJsonObject &res) {
+                mcpView->setHostBusy(host, false);
+                if (res.contains("error")) {
+                    const QString msg = res.value("message").toString("部署失败");
+                    mcpView->setReceipt(host + " 部署失败 · " + msg, res, false);
+                    notify(msg, "danger");
+                    refreshState(true);
+                    return;
+                }
+                const QString label = host + " MCP 已开启";
+                mcpView->setReceipt(label, res.value("receipt").toObject(), true);
+                if (res.contains("mcp")) mcpView->setState(res.value("mcp").toObject());
+                notify(label, "success");
+            });
+        };
+        mcpView->uninstallRequested = [this](const QString &host) {
+            mcpView->setHostBusy(host, true, "卸载中");
+            request("POST", "/api/mcp/uninstall", {{"host", host}}, [this, host](const QJsonObject &res) {
+                mcpView->setHostBusy(host, false);
+                if (res.contains("error")) {
+                    const QString msg = res.value("message").toString("卸载失败");
+                    mcpView->setReceipt(host + " 卸载失败 · " + msg, res, false);
+                    notify(msg, "danger");
+                    refreshState(true);
+                    return;
+                }
+                const QString label = host + " MCP 已关闭";
+                mcpView->setReceipt(label, res.value("receipt").toObject(), true);
+                if (res.contains("mcp")) mcpView->setState(res.value("mcp").toObject());
+                notify(label, "info");
+            });
+        };
+        mcpView->probeRequested = [this] {
+            mcpView->setProbeBusy(true);
+            request("POST", "/api/mcp/probe", {}, [this](const QJsonObject &res) {
+                mcpView->setProbeBusy(false);
+                const auto p = res.value("probe").toObject();
+                const bool ok = p.value("ok").toBool();
+                const QString summary = ok
+                    ? QString("握手成功 · %1 个工具 · %2 ms")
+                        .arg(p.value("tool_count").toInt())
+                        .arg(p.value("latency_ms").toDouble(), 0, 'f', 0)
+                    : QString("握手失败 · %1").arg(p.value("error").toString(res.value("message").toString()));
+                mcpView->setReceipt(summary, p.isEmpty() ? res : p, ok);
+                notify(summary, ok ? "success" : "danger");
+            });
+        };
+
+        // Polling timers
+        auto *stateTimer = new QTimer(this);
+        connect(stateTimer, &QTimer::timeout, this, [this] { refreshState(); });
+        stateTimer->start(2000);
+
+        auto *logTimer = new QTimer(this);
+        connect(logTimer, &QTimer::timeout, this, [this] {
+            if (pages->currentIndex() == PageProgress && progressView->isSelectedActive()) {
+                refreshLogs(progressView->activeTaskId());
+            }
         });
-        navigation->setCurrentRow(0);
-        if (smokeOutput.isEmpty() && Launcher::preferences().value("ui/railCollapsed", false).toBool()) {
-            toggleNavigation(false);
-        }
-        auto *timer = new QTimer(this);
-        connect(timer, &QTimer::timeout, this, [this]() {
-            refresh(false);
-            if (!inspectingSmoke) loadTranscript();
-        });
-        timer->start(1800);
-        auto *detailTimer = new QTimer(this);
-        connect(detailTimer, &QTimer::timeout, this, [this]() {
-            if (workbench->isVisible() && !inspectingSmoke) loadTask(workbench->selectedTaskId());
-        });
-        detailTimer->start(3000);
-        approvalView->renderDetail(deciding, restarting);
-        refresh(true);
+        logTimer->start(1000);
+
+        refreshState(true);
     }
 };
 
-int main(int argc, char **argv) {
+int main(int argc, char *argv[]) {
     QApplication app(argc, argv);
-    QApplication::setStyle("Fusion");
-    app.setFont(QFont("Microsoft YaHei UI", 10));
-    QCoreApplication::setApplicationName("ConductorDesktop");
-    QCoreApplication::setApplicationVersion(CONDUCTOR_VERSION);
+    app.setApplicationName("Agent Bridge");
+    app.setApplicationVersion(QStringLiteral(CONDUCTOR_VERSION));
     Theme::apply(app);
 
     QCommandLineParser parser;
-    parser.addHelpOption();
-    parser.addOption(QCommandLineOption(QStringList{"project"}, "Project directory", "path"));
-    parser.addOption(QCommandLineOption(QStringList{"python"}, "Python executable", "path"));
-    parser.addOption(QCommandLineOption(QStringList{"source"}, "Conductor source/import directory", "path"));
-    parser.addOption(QCommandLineOption(QStringList{"smoke-output"}, "Capture loaded views", "path"));
-    parser.addOption(QCommandLineOption(QStringList{"smoke-transfer"}, "Exercise explicit synthetic transfer source in GUI smoke", "path"));
-    parser.addOption(QCommandLineOption(QStringList{"smoke-restart"}, "Exercise service restart in the existing smoke run"));
-    parser.addOption(QCommandLineOption(QStringList{"smoke-reload"}, "Exercise one-click Conductor and MCP reload"));
-    parser.addOption(QCommandLineOption(QStringList{"smoke-close-ms"}, "Close only this GUI after milliseconds", "ms"));
-    parser.addOption(QCommandLineOption(QStringList{"window-size"}, "Initial logical size, e.g. 1024x760", "size"));
+    parser.addOption({"project", "Project workspace directory", "path"});
+    parser.addOption({"python", "Python executable path", "path"});
+    parser.addOption({"source", "Agent Bridge source directory", "path"});
+    parser.addOption({"smoke-output", "Optional screenshot output directory", "path"});
+    parser.addOption({"smoke-close-ms", "Auto close window after N ms", "ms"});
     parser.process(app);
 
     const QString source = Launcher::resolveSource(parser.value("source"));
     const QString python = Launcher::resolvePython(parser.value("python"), source);
-    if (source.isEmpty() || python.isEmpty()) {
-        QMessageBox::critical(nullptr, "环境未就绪",
-            "未能自动定位 Python 运行时或 conductor 源码目录。\n请通过 --python / --source 指定，或使用 scripts/start-desktop.ps1 启动。");
-        return 2;
-    }
-
     QString project = parser.value("project");
-    if (project.isEmpty()) {
-        project = Launcher::lastProject();
-        if (project.isEmpty()) {
-            project = Launcher::chooseProjectDialog();
-        }
-        if (project.isEmpty()) return 0;
-    }
-    project = QDir(project).absolutePath();
-    QDir().mkpath(project + "/.conductor");
-    if (parser.value("smoke-output").isEmpty()) {
-        Launcher::recordRecentProject(project);
-    }
+    if (project.isEmpty()) project = Launcher::lastProject();
+    if (project.isEmpty()) project = Launcher::chooseProjectDialog();
+    if (project.isEmpty()) return 0;
 
-    char *error = nullptr;
-    Runtime runtime(bridge_open(project.toUtf8().constData(), python.toUtf8().constData(), source.toUtf8().constData(), &error), bridge_close);
-    if (!runtime) {
-        const QString message = QString::fromUtf8(error);
-        bridge_free(error);
-        QMessageBox::critical(nullptr, "连接失败", message + "\n请查看 .conductor/desktop.stderr.log");
+    const QString smokeDir = parser.value("smoke-output");
+    if (smokeDir.isEmpty()) Launcher::recordRecentProject(project);
+
+    char *err = nullptr;
+    void *raw = bridge_open(project.toUtf8().constData(), python.toUtf8().constData(), source.toUtf8().constData(), &err);
+    if (!raw) {
+        const QString msg = err ? QString::fromUtf8(err) : QString("无法启动后端服务");
+        if (err) bridge_free(err);
+        QMessageBox::critical(nullptr, "Agent Bridge 启动失败", msg);
         return 1;
     }
 
-    qApp->setProperty("smokeOutput", parser.value("smoke-output"));
-    Window window(runtime, project, parser.value("smoke-output"),
-                  parser.isSet("smoke-restart"), parser.isSet("smoke-reload"), parser.value("smoke-transfer"));
-    const auto requestedSize = parser.value("window-size").split('x');
-    if (requestedSize.size() == 2 && requestedSize[0].toInt() >= 960 && requestedSize[1].toInt() >= 640)
-        window.resize(requestedSize[0].toInt(), requestedSize[1].toInt());
-    window.show();
+    Runtime rt(raw, [](void *ptr) { bridge_close(ptr); });
+    Window win(rt, QDir::cleanPath(QDir(project).absolutePath()), smokeDir);
+    win.show();
 
-    if (parser.isSet("smoke-close-ms")) {
-        app.setQuitOnLastWindowClosed(false);
-        QTimer::singleShot(parser.value("smoke-close-ms").toInt(), &app, [&window, &app, &parser]() {
-            window.closeFromCaption();
-            if (!parser.value("smoke-output").isEmpty()) {
-                QFile result(parser.value("smoke-output") + "/close.json");
-                result.open(QIODevice::WriteOnly);
-                result.write(QJsonDocument(QJsonObject{{"caption_close_button", !window.isVisible()}}).toJson());
-            }
-            app.quit();
-        });
+    const int closeMs = parser.value("smoke-close-ms").toInt();
+    if (closeMs > 0) {
+        QTimer::singleShot(closeMs, &win, [&win] { win.closeFromCaption(); });
     }
-    const int result = app.exec();
-    QThreadPool::globalInstance()->waitForDone();
-    return result;
+    return app.exec();
 }

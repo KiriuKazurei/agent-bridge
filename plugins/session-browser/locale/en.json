@@ -1,6 +1,0 @@
-{
-  "meta": {
-    "title": "Session Browser",
-    "description": "Browse every session grouped by workspace and select one; bind a bridge session and dispatch tasks to it over the local Bridge interface."
-  }
-}
