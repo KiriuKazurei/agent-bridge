@@ -68,7 +68,13 @@ class Workbench : public QWidget {
     QWidget *deliveryRow = new QWidget;
     ElidedLabel *deliverySummary = new ElidedLabel, *deliveryPreview = new ElidedLabel;
     QPushButton *showDelivery = new QPushButton("查看结果");
-    QString boundChatId, latestDispatchId;
+    QJsonObject bridgeState, connectionState;
+    QString boundChatId, controllerHost, dispatchExecutor, chosenExecutor, latestDispatchId;
+    QPushButton *chooseExecutor = new QPushButton("选择执行端");
+    QString pinnedTask, pinnedAttempt, guideTask, chosenController;
+    QPushButton *chooseController = new QPushButton("选择主控");
+    QMap<QString, QJsonObject> connectedControllers;
+    void renderGuide();
     QString latestDeliveryTaskId, latestDeliveryAttemptId, pendingDeliveryAnchor;
     QScrollArea *cardScroll = new QScrollArea;
     QScrollArea *taskPaneScroll = new QScrollArea;
@@ -121,12 +127,15 @@ public:
     std::function<void(QString, QString)> stopRequested;
     std::function<void(QString)> taskSelected;
     std::function<void(int)> navigateRequested;
+    std::function<void(QString)> approvalsRequested;
     std::function<void()> transcriptRequested;
     void setState(const QJsonObject &value);
+    QString newTaskTemplate(const QString &project);
     void setBridgeState(const QJsonObject &bridge, const QJsonObject &connections);
     void setTaskDetail(const QJsonObject &value);
     QString visibleTranscriptAttempt() const;
     void setTranscript(const QJsonObject &value);
+    void openAttempt(const QString &task, const QString &attempt);
     void inspectTranscript(const QString &attempt);
     void focusSearch() { search->setFocus(); search->selectAll(); }
     void openTask(const QString &id) { selectTask(id, true); }

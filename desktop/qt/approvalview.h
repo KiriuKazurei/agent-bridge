@@ -16,7 +16,11 @@ class ApprovalView : public QWidget {
     QPushButton *allowBtn = new QPushButton("仅允许这一次");
     QPushButton *rejectBtn = new QPushButton("拒绝请求");
     QJsonArray items;
-    QString selectedId, displayedId;
+    QString selectedId, displayedId, taskScope;
+    QJsonArray allItems;
+    QLabel *scopeLabel = new QLabel;
+    QPushButton *back = new QPushButton("返回任务"), *clearScope = new QPushButton("全部请求");
+    bool decisionBusy = false, serviceBusy = false;
 
     static QString pretty(const QJsonValue &value) {
         return QString::fromUtf8(value.isArray()
@@ -33,7 +37,7 @@ class ApprovalView : public QWidget {
     }
 
 public:
-    std::function<void(QString)> decisionRequested;
+    std::function<void(QString)> decisionRequested, taskRequested;
 
     explicit ApprovalView(QWidget *parent = nullptr) : QWidget(parent) {
         auto *layout = new QVBoxLayout(this);
@@ -50,6 +54,13 @@ public:
         header->addWidget(notice);
         layout->addLayout(header);
 
+        auto *scopeBar = new QHBoxLayout;
+        scopeBar->addWidget(scopeLabel, 1);
+        scopeBar->addWidget(clearScope);
+        scopeBar->addWidget(back);
+        layout->addLayout(scopeBar);
+        connect(back, &QPushButton::clicked, this, [this]() { if (taskRequested) taskRequested(taskScope); });
+        connect(clearScope, &QPushButton::clicked, this, [this]() { focusTask({}); });
         emptyState->setObjectName("emptyState");
         emptyState->setAlignment(Qt::AlignCenter);
         emptyState->setWordWrap(true);
@@ -112,8 +123,9 @@ public:
 
         connect(list, &QTreeWidget::currentItemChanged, this, [this](QTreeWidgetItem *item) {
             selectedId = item ? item->data(0, Qt::UserRole).toString() : QString();
-            renderDetail(false, false);
+            renderDetail(decisionBusy, serviceBusy);
         });
+        focusTask({});
         connect(allowBtn, &QPushButton::clicked, this, [this]() { if (decisionRequested) decisionRequested("allowed-once"); });
         connect(rejectBtn, &QPushButton::clicked, this, [this]() { if (decisionRequested) decisionRequested("rejected"); });
     }
@@ -129,8 +141,30 @@ public:
         return {};
     }
 
+    bool scoped() const { return !taskScope.isEmpty(); }
+
+    void focusTask(const QString &task) {
+        taskScope = task;
+        selectedId.clear();
+        updateItems(allItems, decisionBusy, serviceBusy);
+        if (!task.isEmpty() && list->topLevelItemCount() == 1)
+            list->setCurrentItem(list->topLevelItem(0));
+    }
+
     void updateItems(const QJsonArray &next, bool deciding, bool restarting) {
-        items = next;
+        allItems = next;
+        items = {};
+        for (const auto &entry : allItems) {
+            const auto item = entry.toObject();
+            if (taskScope.isEmpty() || (item.value("task_id").toString() == taskScope && item.value("status") == "pending"))
+                items.append(entry);
+        }
+        if (selectedRequest().isEmpty()) selectedId.clear();
+        scopeLabel->setText("任务 " + taskScope + " · 待审批");
+        scopeLabel->setVisible(!taskScope.isEmpty());
+        back->setVisible(!taskScope.isEmpty());
+        clearScope->setVisible(!taskScope.isEmpty());
+        emptyState->setText(taskScope.isEmpty() ? "暂无审批请求。若执行端正在等待，请到「Agent 接入」检查连接。" : "此任务当前没有待审批请求。");
         {
             QSignalBlocker blocker(list);
             list->clear();
@@ -151,6 +185,8 @@ public:
     }
 
     void renderDetail(bool deciding, bool restarting) {
+        decisionBusy = deciding;
+        serviceBusy = restarting;
         const bool hasItems = !items.isEmpty();
         emptyState->setVisible(!hasItems);
         split->setVisible(hasItems);

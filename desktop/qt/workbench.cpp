@@ -8,6 +8,8 @@ QString json(const QJsonValue &v) {
     return QString::fromUtf8(v.isArray() ? QJsonDocument(v.toArray()).toJson(QJsonDocument::Indented)
                                         : QJsonDocument(v.toObject()).toJson(QJsonDocument::Indented));
 }
+const QStringList templateExecutors{"codex:cli", "cursor:cli", "antigravity:cli", "dsh:desktop",
+                                    "codex:mailbox", "cursor:desktop", "antigravity:mailbox"};
 QString statusName(const QString &s) {
     static const QMap<QString, QString> names{{"pending", "等待依赖"}, {"ready", "就绪"}, {"dispatched", "已派发"},
         {"running", "执行中"}, {"blocked", "需要关注"}, {"completed", "待验收"}, {"in_review", "审查中"},
@@ -337,6 +339,8 @@ Workbench::Workbench(QWidget *parent) : QWidget(parent) {
         bridgeHint->setObjectName("muted");
         bridgeHint->setWordWrap(true);
         bindingActions->addWidget(bridgeHint, 1);
+        bindingActions->addWidget(chooseController);
+        bindingActions->addWidget(chooseExecutor);
         bindingActions->addWidget(copyDispatch);
         bindingActions->addWidget(editBinding);
         obLayout->addLayout(bindingActions);
@@ -368,19 +372,32 @@ Workbench::Workbench(QWidget *parent) : QWidget(parent) {
             taskPaneScroll->ensureWidgetVisible(lowerModes, 0, 8);
         });
         connect(editBinding, &QPushButton::clicked, this, [this]() { if (navigateRequested) navigateRequested(6); });
+        connect(chooseController, &QPushButton::clicked, this, [this]() {
+            bool ok = false;
+            const auto choice = QInputDialog::getItem(this, "选择主控", "当前项目已连接的主控聊天",
+                                                       connectedControllers.keys(), 0, false, &ok);
+            if (ok) { chosenController = choice; renderGuide(); }
+        });
+        connect(chooseExecutor, &QPushButton::clicked, this, [this]() {
+            bool ok = false;
+            const auto choice = QInputDialog::getItem(this, "选择执行端", "用于本次任务模板的执行方式",
+                                                       templateExecutors, 0, false, &ok);
+            if (ok) { chosenExecutor = choice; renderGuide(); }
+        });
         connect(copyDispatch, &QPushButton::clicked, this, [this]() {
-            if (boundChatId.isEmpty()) return;
-            QApplication::clipboard()->setText(
-                "请使用 Conductor 处理以下任务。先确认当前项目和此 Codex 聊天的桥接（聊天 ID："
-                + boundChatId + "），然后按 conductor-parent 流程拟定计划、派发到已绑定的执行端，并跟踪交付与验收。\n\n任务目标：\n验收标准：");
-            QToolTip::showText(copyDispatch->mapToGlobal(QPoint(0, copyDispatch->height())), "已复制，请填好后粘贴到上方 Codex 聊天", copyDispatch);
+            if (boundChatId.isEmpty() || dispatchExecutor.isEmpty()) return;
+            QApplication::clipboard()->setText(QString("请使用 Conductor 处理以下任务。先确认当前项目和 %1 主控聊天（%2），"
+                "检查执行端 %3 是否可用，按该路由拟定计划、派发并跟踪交付与独立验收。\n\n任务目标：\n验收标准：")
+                .arg(controllerHost, boundChatId, dispatchExecutor));
+            QToolTip::showText(copyDispatch->mapToGlobal(QPoint(0, copyDispatch->height())),
+                               "已复制，请在上方主控聊天填写目标和验收标准", copyDispatch);
         });
         connect(showDispatch, &QPushButton::clicked, this, [this]() {
             openTask(latestDispatchId);
             if (compact) lowerTabs->setCurrentWidget(inspectorPane);
             taskPaneScroll->ensureWidgetVisible(lowerModes, 0, 8);
         });
-        connect(showApproval, &QPushButton::clicked, this, [this]() { if (navigateRequested) navigateRequested(4); });
+        connect(showApproval, &QPushButton::clicked, this, [this]() { if (approvalsRequested) approvalsRequested(latestDispatchId); });
     }
     rightLayout->insertWidget(rightLayout->indexOf(scopeLabel), onboardingCard);
     setBridgeState({}, {});
@@ -420,6 +437,7 @@ Workbench::Workbench(QWidget *parent) : QWidget(parent) {
         if (transcriptRequested && !visibleTranscriptAttempt().isEmpty()) transcriptRequested();
     });
     connect(transcriptAttempts, &QComboBox::currentIndexChanged, this, [this]() {
+        pinnedTask.clear(); pinnedAttempt.clear();
         transcriptHasReplies = false;
         transcriptText->setPlainText("正在读取本次尝试的消息…");
         if (transcriptRequested) transcriptRequested();
@@ -458,6 +476,7 @@ Workbench::Workbench(QWidget *parent) : QWidget(parent) {
     connect(treeDepth, &QComboBox::currentIndexChanged, this, [this](int depth) { if (depth >= 0) setHierarchyDepth(depth); });
     connect(description, &QTextBrowser::anchorClicked, this, [this](const QUrl &url) {
         if (url.scheme() == "task") selectTask(QUrl::fromPercentEncoding(url.toString().mid(5).toUtf8()), true);
+        else if (url.scheme() == "approval" && approvalsRequested) approvalsRequested(selectedId);
         else if (url.isLocalFile()) QDesktopServices::openUrl(url);
     });
     connect(fitButton, &QPushButton::clicked, this, [this]() { dependency->fit(); });
@@ -502,43 +521,121 @@ static QString liveProgressText(const QJsonObject &task) {
 }
 
 void Workbench::setBridgeState(const QJsonObject &bridge, const QJsonObject &connections) {
-    const auto id = str(bridge, "controller_session_id");
-    const auto parent = str(bridge, "executor_session_id");
-    QString chatTitle, parentTitle;
-    QJsonObject route;
-    for (const auto &value : connections.value("agents").toArray()) {
-        const auto agent = value.toObject();
-        const bool dsh = str(agent, "id") == "dsh:desktop";
-        if (dsh) route = agent.value("route").toObject();
-        if (!dsh && str(agent, "harness") != "codex") continue;
-        for (const auto &entry : agent.value("sessions").toArray()) {
-            const auto session = entry.toObject();
-            const auto title = str(session, "title").simplified();
-            if (title.isEmpty()) continue;
-            const auto sessionId = str(session, "session_id");
-            if (dsh && sessionId == parent) parentTitle = title;
-            if (!dsh && sessionId == id) chatTitle = title;
-        }
+    bridgeState = bridge;
+    connectionState = connections;
+    renderGuide();
+}
+
+QString Workbench::newTaskTemplate(const QString &project) {
+    QDialog dialog(window());
+    dialog.setWindowTitle("发起新任务");
+    dialog.setMinimumWidth(440);
+    QFormLayout form(&dialog);
+    QComboBox controllers, executors;
+    const auto current = boundChatId.isEmpty() ? QString() : controllerHost + " · " + boundChatId;
+    QStringList chats = connectedControllers.keys();
+    if (!current.isEmpty()) { chats.removeAll(current); chats.prepend(current); }
+    if (chats.isEmpty()) chats.append("接收此模板的主控聊天");
+    controllers.addItems(chats);
+    executors.setObjectName("newTaskExecutor");
+    executors.addItems(templateExecutors);
+    if (!dispatchExecutor.isEmpty()) {
+        if (executors.findText(dispatchExecutor) < 0) executors.addItem(dispatchExecutor);
+        executors.setCurrentText(dispatchExecutor);
+    } else {
+        executors.setPlaceholderText("选择执行端");
+        executors.setCurrentIndex(-1);
     }
-    const auto status = str(bridge, "binding_status");
-    boundChatId = status == "bound" ? id : QString();
+    QPlainTextEdit goal, criteria;
+    goal.setPlaceholderText("要完成什么？也可复制后在聊天中填写");
+    criteria.setPlaceholderText("怎样判断任务完成？");
+    goal.setMaximumHeight(84);
+    criteria.setMaximumHeight(84);
+    QLabel path(project);
+    path.setTextFormat(Qt::PlainText);
+    path.setWordWrap(true);
+    form.addRow("项目", &path);
+    form.addRow("主控聊天", &controllers);
+    form.addRow("执行端", &executors);
+    form.addRow("任务目标", &goal);
+    form.addRow("验收标准", &criteria);
+    QDialogButtonBox buttons(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    auto *copy = buttons.button(QDialogButtonBox::Ok);
+    copy->setText("复制任务模板");
+    buttons.button(QDialogButtonBox::Cancel)->setText("取消");
+    copy->setEnabled(executors.currentIndex() >= 0);
+    connect(&executors, &QComboBox::currentIndexChanged, &dialog, [copy](int index) { copy->setEnabled(index >= 0); });
+    form.addRow(&buttons);
+    connect(&buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+    connect(&buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    if (dialog.exec() != QDialog::Accepted) return {};
+    return QString("请使用 Conductor 处理新任务。项目：%1。主控：%2。请确认执行端 %3 可用，"
+        "按该路由拟定计划、派发并跟踪交付与独立验收。\n\n任务目标：%4\n验收标准：%5")
+        .arg(project, controllers.currentText(), executors.currentText(), goal.toPlainText().trimmed(), criteria.toPlainText().trimmed());
+}
+
+void Workbench::renderGuide() {
+    const auto task = tasksById.value(selectedId);
+    const auto controller = agentsById.value(str(task, "controller_id"));
+    boundChatId = str(controller, "session_id");
+    controllerHost = str(controller, "host");
+    const bool savedBridge = str(bridgeState, "binding_status") == "bound";
+    connectedControllers.clear();
+    for (const auto &entry : connectionState.value("agents").toArray()) {
+        const auto agent = entry.toObject();
+        if (str(agent, "id").startsWith("brain:") && str(agent, "status") == "connected" && !str(agent, "session_id").isEmpty())
+            connectedControllers.insert(str(agent, "harness") + " · " + str(agent, "session_id"), agent);
+    }
+    if (!connectedControllers.contains(chosenController)) chosenController.clear();
+    chooseController->setVisible(task.isEmpty() && !connectedControllers.isEmpty()
+                                 && (savedBridge || connectedControllers.size() > 1));
+    if (task.isEmpty() && chosenController.isEmpty() && savedBridge) {
+        boundChatId = str(bridgeState, "controller_session_id");
+        controllerHost = "Codex";
+    } else if (task.isEmpty() && (!chosenController.isEmpty() || connectedControllers.size() == 1)) {
+        const auto agent = chosenController.isEmpty() ? connectedControllers.first() : connectedControllers.value(chosenController);
+        boundChatId = str(agent, "session_id");
+        controllerHost = str(agent, "harness");
+    }
+    const bool matchesBridge = savedBridge && boundChatId == str(bridgeState, "controller_session_id")
+        && controllerHost.compare("codex", Qt::CaseInsensitive) == 0;
+    dispatchExecutor = !chosenExecutor.isEmpty() ? chosenExecutor : str(task, "executor");
+    if (dispatchExecutor.isEmpty() && task.isEmpty() && matchesBridge) dispatchExecutor = "dsh:desktop";
+    const auto sessionLabel = [this](const QString &host, const QString &id) {
+        for (const auto &entry : connectionState.value("agents").toArray()) {
+            const auto agent = entry.toObject();
+            if (str(agent, "harness").compare(host, Qt::CaseInsensitive) != 0) continue;
+            for (const auto &value : agent.value("sessions").toArray()) {
+                const auto session = value.toObject();
+                if (str(session, "session_id") == id && !str(session, "title").isEmpty())
+                    return str(session, "title") + " · " + id;
+            }
+        }
+        return id;
+    };
     controllerBinding->setText(boundChatId.isEmpty() ? "主控聊天 · 尚未确认" :
-        "主控聊天 · Codex · " + (chatTitle.isEmpty() ? id : chatTitle + " · " + id));
-    QString executor = "执行端 · DSH Desktop";
-    if (!parent.isEmpty()) executor += " · " + (parentTitle.isEmpty() ? parent : parentTitle + " · " + parent);
-    const auto model = str(bridge, "model");
-    if (!model.isEmpty()) executor += " · " + str(bridge, "provider") + " / " + model;
-    executorBinding->setText(executor + (parent.isEmpty() ? " · 未选父会话" : QString()));
-    copyDispatch->setVisible(!boundChatId.isEmpty());
-    if (status == "bound")
-        bridgeHint->setText(route.value("ready").toBool() ? "桥接就绪。在上方 Codex 聊天发送任务。" :
-            "绑定已保存。等待执行端就绪，连接详情见 Agent 接入。");
-    else if (status == "mismatch")
-        bridgeHint->setText("执行父会话已变化。请在 Agent 接入重新选择会话桥接。");
-    else if (status == "unbound")
-        bridgeHint->setText("在 Agent 接入选择主控聊天和执行父会话。");
-    else
-        bridgeHint->setText("暂时无法确认当前桥接状态。");
+        QString("%1 · %2 · %3").arg(task.isEmpty() ? "主控聊天" : "所选任务的主控聊天", controllerHost, sessionLabel(controllerHost, boundChatId)));
+    QString executor = dispatchExecutor.isEmpty() ? QString("执行端 · 尚未选择") :
+        (chosenExecutor.isEmpty() && !task.isEmpty() ? QString("所选任务的执行端 · ") : QString("模板执行端 · ")) + dispatchExecutor;
+    if (dispatchExecutor == "dsh:desktop" && matchesBridge && task.isEmpty()) {
+        executor += " · " + sessionLabel("dsh", str(bridgeState, "executor_session_id"));
+        for (const auto &key : {"provider", "model"})
+            if (!str(bridgeState, key).isEmpty()) executor += " · " + str(bridgeState, key);
+    }
+    executorBinding->setText(executor);
+    chooseExecutor->setVisible(task.isEmpty() || dispatchExecutor.isEmpty() || !chosenExecutor.isEmpty());
+    copyDispatch->setVisible(!boundChatId.isEmpty() && !dispatchExecutor.isEmpty());
+    if (boundChatId.isEmpty() && !chooseController->isHidden()) bridgeHint->setText("请选择发起任务的主控聊天。");
+    else if (boundChatId.isEmpty()) bridgeHint->setText("在主控聊天连接此项目，可在 Agent 接入查看会话。");
+    else if (dispatchExecutor.isEmpty()) bridgeHint->setText("选择执行端后，可复制任务模板到此主控聊天。");
+    else if (dispatchExecutor == "dsh:desktop" && task.isEmpty()) {
+        bool ready = false;
+        for (const auto &entry : connectionState.value("agents").toArray())
+            if (str(entry.toObject(), "id") == "dsh:desktop")
+                ready = entry.toObject().value("route").toObject().value("ready").toBool();
+        if (matchesBridge && ready) bridgeHint->setText("桥接就绪。在上方主控聊天发送任务。");
+        else bridgeHint->setText("请在 Agent 接入确认 DSH 父会话与执行路由，再派发任务。");
+    } else bridgeHint->setText("复制任务模板，在此主控聊天填写目标并确认派发。");
 }
 
 void Workbench::renderDispatch() {
@@ -564,6 +661,19 @@ void Workbench::renderDispatch() {
 }
 
 void Workbench::setState(const QJsonObject &value) {
+    if (state.value("project") != value.value("project") || value.isEmpty()) {
+        chosenExecutor.clear(); chosenController.clear(); pinnedTask.clear(); pinnedAttempt.clear();
+        loadedDetail = {};
+        pendingDeliveryAnchor.clear();
+        selectedVersion.clear();
+        renderedState.clear();
+        timelineSignature.clear();
+        transcriptTask.clear();
+        newestTranscriptAttempt.clear();
+        transcriptHasReplies = false;
+        transcriptText->clear();
+        raw->clear();
+    }
     state = value; const auto projection = value.value("workbench").toObject();
     const auto signature = QJsonDocument(projection).toJson(QJsonDocument::Compact); if (signature == renderedState) return;
     renderedState = signature; taskModels = projection.value("tasks").toArray(); agentModels = projection.value("agents").toArray(); edgeModels = projection.value("edges").toArray();
@@ -853,6 +963,9 @@ void Workbench::renderSelection() {
         (status == "dispatched" || status == "running" || status == "blocked" || status == "cancelling"));
     stopTask->setEnabled(status != "cancelling");
     stopTask->setText(status == "cancelling" ? "正在停止…" : "停止任务");
+    if (guideTask != selectedId) { chosenExecutor.clear(); guideTask = selectedId; }
+    if (pinnedTask != selectedId) { pinnedTask.clear(); pinnedAttempt.clear(); }
+    renderGuide();
     updateTranscriptAttempts();
     const auto t = tasksById.value(selectedId); selectionMeta->setText(t.isEmpty() ? QString() : statusName(str(t, "status")) + "  ·  " + str(t, "executor").section(':', 0, 0).toUpper() + "  ·  " + shortSession(str(t, "native_session_id"))); selectionTitle->setText(t.isEmpty() ? "选择任务以查看详情" : str(t, "title"));
     // Tree/list folding never hides the independently selected task's detail pane.
@@ -875,6 +988,8 @@ void Workbench::renderSelection() {
     QString body = "<div class='card'><span style='color:" + statusHex + ";font-weight:600;'>● " + statusName(str(t, "status")).toHtmlEscaped()
         + "</span>" + typePill + "<div class='sub'>" + str(t.value("phase").toObject(), "label").toHtmlEscaped()
         + "</div><div class='kv'>" + nextActionText(t).toHtmlEscaped() + "</div></div>";
+    if (str(t, "next_action") == "human_approval")
+        body += "<div><a href='approval:pending'>查看本任务的待审批请求</a></div>";
     const QString routing = "<div class='sec'><div class='secTitle'>路由与会话</div>"
         "<div class='kv'>主控：" + str(t, "controller_label").toHtmlEscaped() + "</div>"
         "<div class='kv'>执行器：<code>" + str(t, "executor").toHtmlEscaped() + "</code></div>"
@@ -987,7 +1102,7 @@ void Workbench::renderSelection() {
         "</style><body>" + body + "</body></html>");
     description->verticalScrollBar()->setValue(scroll); renderTimeline();
     if (str(loadedDetail.value("task").toObject(), "task_id") != selectedId) {
-        raw->clear();
+        raw->setPlainText("正在读取任务详情…");
         return;
     }
     if (raw->toPlainText().isEmpty()) raw->setPlainText(json(loadedDetail));
@@ -1008,7 +1123,8 @@ void Workbench::updateTranscriptAttempts() {
         ? loadedDetail.value("attempts").toArray() : QJsonArray{};
     const auto newest = attempts.isEmpty() ? QString() : str(attempts.last().toObject(), "attempt_id");
     if (transcriptTask == selectedId && newestTranscriptAttempt == newest
-            && transcriptAttempts->count() == attempts.size()) return;
+            && transcriptAttempts->count() == attempts.size()
+            && (pinnedAttempt.isEmpty() || transcriptAttempts->currentData().toString() == pinnedAttempt)) return;
     const auto previous = transcriptTask == selectedId ? transcriptAttempts->currentData().toString() : QString();
     const bool followNewest = previous.isEmpty() || previous == newestTranscriptAttempt;
     transcriptTask = selectedId;
@@ -1022,10 +1138,16 @@ void Workbench::updateTranscriptAttempts() {
             transcriptAttempts->addItem(QString("尝试 %1 · %2").arg(attempt.value("seq").toInt())
                 .arg(str(attempt, "executor_ref")), id);
         }
-        if (!followNewest) {
+        if (!pinnedAttempt.isEmpty()) transcriptAttempts->setCurrentIndex(transcriptAttempts->findData(pinnedAttempt));
+        else if (!followNewest) {
             const int index = transcriptAttempts->findData(previous);
             if (index >= 0) transcriptAttempts->setCurrentIndex(index);
         }
+    }
+    if (!pinnedAttempt.isEmpty() && transcriptAttempts->currentIndex() < 0) {
+        transcriptHasReplies = false;
+        transcriptText->setPlainText(attempts.isEmpty() ? "正在读取所选尝试…" : "任务详情中未找到所选尝试。");
+        return;
     }
     if (previous != transcriptAttempts->currentData().toString() || newest.isEmpty()) {
         transcriptHasReplies = false;
@@ -1036,6 +1158,14 @@ void Workbench::updateTranscriptAttempts() {
 
 QString Workbench::visibleTranscriptAttempt() const {
     return transcriptPane->isVisible() ? transcriptAttempts->currentData().toString() : QString();
+}
+
+void Workbench::openAttempt(const QString &task, const QString &attempt) {
+    if (!tasksById.contains(task)) return;
+    pinnedTask = task;
+    pinnedAttempt = attempt;
+    openTask(task);
+    inspectTranscript(attempt);
 }
 
 void Workbench::inspectTranscript(const QString &attempt) {
@@ -1229,7 +1359,7 @@ QJsonObject Workbench::inspectInteractions() {
         {"agent_filter_ok", agentFilter}, {"search_empty_ok", emptyFilter}, {"selection_retained", retained}, {"columns", columnCount},
         {"latest_dispatch_reveals_task", latestDispatchRevealsTask},
         {"workbench_action_labels_fit", actionLabelsFit},
-        {"bound_chat_visible", boundChatId.isEmpty() ? copyDispatch->isHidden() :
+        {"bound_chat_visible", (boundChatId.isEmpty() || dispatchExecutor.isEmpty()) ? copyDispatch->isHidden() :
             !copyDispatch->isHidden() && controllerBinding->fullValue().contains(boundChatId)},
         {"graph_click_ok", graphClick}, {"card_overlap_free", noOverlap}, {"card_content_fits", contentFits}, {"compact", compact},
         {"agent_collapse_ok", collapseOk}, {"agent_tree_links", parentLinks},

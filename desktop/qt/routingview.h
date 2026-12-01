@@ -104,7 +104,7 @@ class RoutingView : public QWidget {
         native->setVisible(!facts.isEmpty());
     }
 public:
-    std::function<void(QString)> taskRequested;
+    std::function<void(QString, QString)> taskRequested;
     std::function<void()> refreshRequested;
 
     explicit RoutingView(QWidget *parent = nullptr) : QWidget(parent) {
@@ -171,7 +171,7 @@ public:
         layout->addWidget(route);
         layout->addStretch();
         connect(attempts, &QComboBox::currentIndexChanged, this, [this] { render(); });
-        connect(open, &QPushButton::clicked, this, [this] { if (taskRequested) taskRequested(field(selection(), "task_id")); });
+        connect(open, &QPushButton::clicked, this, [this] { if (taskRequested) taskRequested(field(selection(), "task_id"), field(selection(), "attempt_id")); });
         render();
     }
     void setState(const QJsonObject &value) {

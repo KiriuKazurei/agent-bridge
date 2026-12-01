@@ -42,6 +42,10 @@ class Window : public ChromeWindow {
     QToolButton *railToggle = new QToolButton;
     bool railCollapsed = false;
     QStackedWidget *pages = new QStackedWidget;
+    QPushButton *newTask = new QPushButton("发起新任务");
+    ElidedLabel *projectPathHint = new ElidedLabel;
+    quint64 projectGeneration = 0;
+    QJsonObject switchSmoke;
     QToolButton *projectSwitcher = new QToolButton;
     QMenu *projectMenu = new QMenu;
     QFrame *crashBanner = new QFrame;
@@ -115,6 +119,7 @@ class Window : public ChromeWindow {
     void updateProjectMenu() {
         projectMenu->clear();
         const QString name = QFileInfo(currentProject).fileName();
+        projectPathHint->setText(currentProject);
         projectSwitcher->setText(name.isEmpty() ? currentProject : name);
         projectSwitcher->setToolTip("当前项目：" + currentProject + "\n点击切换最近项目或打开新工作区 (Ctrl+Shift+O)");
         const auto recent = Launcher::recentProjects();
@@ -148,6 +153,23 @@ class Window : public ChromeWindow {
         if (restarting || switchingProject || deciding) return;
         switchingProject = true;
         projectSwitcher->setEnabled(false);
+        newTask->setEnabled(false);
+        ++projectGeneration;
+        ++detailRequestId;
+        loading = false;
+        loadingTranscript = false;
+        loadingTask.clear();
+        selectedTask.clear();
+        currentState = {};
+        lastStateVersion = 0;
+        workbench->setBridgeState({}, {});
+        workbench->setState({});
+        routing->setState({});
+        approvalView->updateItems({}, deciding, restarting);
+        approvalView->focusTask({});
+        requirementsView->setRequirements({});
+        dependenciesView->setGraph({}, {});
+        summary->clear();
         connection->setText("正在切换项目…");
         auto *watcher = new QFutureWatcher<QByteArray>(this);
         connect(watcher, &QFutureWatcher<QByteArray>::finished, this, [this, watcher, normalized]() {
@@ -155,6 +177,7 @@ class Window : public ChromeWindow {
             watcher->deleteLater();
             switchingProject = false;
             projectSwitcher->setEnabled(true);
+            newTask->setEnabled(true);
             if (!result.value("switched").toBool()) {
                 const QString err = result.value("message").toString(result.value("error").toString("切换失败"));
                 notify("切换项目失败：" + err, "danger");
@@ -162,13 +185,7 @@ class Window : public ChromeWindow {
                 return;
             }
             currentProject = normalized;
-            ++detailRequestId;
-            loadingTask.clear();
-            workbench->setBridgeState({}, {});
-            workbench->setState({});
-            Launcher::recordRecentProject(currentProject);
-            lastStateVersion = 0;
-            selectedTask.clear();
+            if (smokeOutput.isEmpty()) Launcher::recordRecentProject(currentProject);
             crashBanner->hide();
             updateProjectMenu();
             notify("已切换到项目：" + QFileInfo(currentProject).fileName(), "success");
@@ -350,7 +367,9 @@ class Window : public ChromeWindow {
         const QByteArray route = canShortCircuit
             ? QByteArray("/api/state?since_version=") + QByteArray::number(lastStateVersion)
             : QByteArray("/api/state");
-        request("GET", route, {}, [this](const QJsonObject &state) {
+        const auto generation = projectGeneration;
+        request("GET", route, {}, [this, generation](const QJsonObject &state) {
+            if (generation != projectGeneration) return;
             loading = false;
             if (inspectingSmoke) return;
             if (state.contains("error")) {
@@ -464,6 +483,13 @@ class Window : public ChromeWindow {
                 QTimer::singleShot(300, this, [this]() {
                     QScopedValueRollback<bool> inspection(inspectingSmoke, true);
                     QDir().mkpath(smokeOutput);
+                    if (qEnvironmentVariableIsSet("CONDUCTOR_SMOKE_SWITCH_TO")) return;
+                    if (qEnvironmentVariableIsSet("CONDUCTOR_SMOKE_WORKFLOW")) {
+                        QFile result(smokeOutput + "/workflow.json");
+                        result.open(QIODevice::WriteOnly);
+                        result.write(QJsonDocument(inspectWorkflow()).toJson());
+                        return;
+                    }
                     grab().save(smokeOutput + "/tasks.png");
                     auto checks = workbench->inspectInteractions();
                     const auto hierarchy = workbench->inspectHierarchy(smokeOutput);
@@ -553,6 +579,118 @@ class Window : public ChromeWindow {
         });
     }
 
+    QJsonObject inspectWorkflow() {
+        const QJsonObject source{{"host", "antigravity"}, {"session_id", "fixture-chat"}};
+        const QJsonObject controller{{"kind", "controller"}, {"id", "controller:test"},
+            {"host", "antigravity"}, {"session_id", "fixture-chat"}, {"task_ids", QJsonArray{"fixture-task"}}};
+        const QJsonObject task{{"task_id", "fixture-task"}, {"controller_id", "controller:test"},
+            {"status", "running"}, {"title", "Workflow fixture"}, {"executor", "cursor:cli"}, {"next_action", "human_approval"}};
+        QJsonObject first{{"task_id", "fixture-task"}, {"source", source}, {"executor", "cursor:cli"},
+            {"title", "Workflow fixture"}, {"seq", 1}, {"attempt_id", "fixture-a1"}};
+        auto second = first;
+        second["seq"] = 2;
+        second["attempt_id"] = "fixture-a2";
+        const QJsonObject routes{{"attempts", QJsonArray{second, first}}};
+        workbench->setBridgeState({}, {});
+        workbench->setState({{"workbench", QJsonObject{{"agents", QJsonArray{controller}}, {"tasks", QJsonArray{task}},
+            {"latest_dispatch", second}, {"routing", routes}}}});
+        auto button = [](QWidget *page, const QString &name) -> QPushButton * {
+            for (auto *b : page->findChildren<QPushButton *>()) if (b->text() == name) return b;
+            return nullptr;
+        };
+        bool guide = false, chat = false;
+        for (auto *l : workbench->findChildren<QLabel *>()) {
+            if (l->toolTip().contains("antigravity") && l->toolTip().contains("fixture-chat")) chat = true;
+            if (l->toolTip().contains("执行端") && l->toolTip().contains("cursor:cli", Qt::CaseInsensitive)) guide = true;
+        }
+        const bool templateAvailable = button(workbench, "复制任务模板")->isVisible();
+        bool templateContent = true;
+        const bool isolatedClipboard = QGuiApplication::platformName() == "offscreen";
+        if (isolatedClipboard) {
+            button(workbench, "复制任务模板")->click();
+            const auto prompt = QApplication::clipboard()->text();
+            templateContent = prompt.contains("antigravity") && prompt.contains("fixture-chat")
+                && prompt.contains("cursor:cli") && prompt.contains("\n任务目标：\n验收标准：");
+        }
+        routing->setState(routes);
+        navigation->setCurrentRow(PageRouting);
+        routing->findChild<QComboBox *>()->setCurrentIndex(1);
+        button(routing, "查看任务详情")->click();
+        workbench->setTaskDetail({{"task", task}, {"attempts", QJsonArray{first, second}}});
+        const bool attempt = workbench->visibleTranscriptAttempt() == "fixture-a1";
+        QJsonObject a{{"status", "pending"}, {"task_id", "another"}, {"approval_id", "other"}};
+        auto b = a; b["task_id"] = "fixture-task"; b["approval_id"] = "one";
+        auto c = b; c["approval_id"] = "two";
+        approvalView->updateItems({a,b,c}, false, false);
+        approvalView->tableWidget()->setCurrentItem(approvalView->tableWidget()->topLevelItem(0));
+        button(workbench, "查看审批")->click();
+        const bool scoped = pages->currentIndex() == PageApprovals
+            && approvalView->tableWidget()->topLevelItemCount() == 2 && approvalView->selectedRequest().isEmpty();
+        approvalView->updateItems({a,b}, false, false);
+        const bool refreshScoped = approvalView->tableWidget()->topLevelItemCount() == 1 && !approvalView->allowButton()->isEnabled();
+        button(approvalView, "返回任务")->click();
+        const bool returned = pages->currentIndex() == PageWorkbench && workbench->selectedTaskId() == "fixture-task";
+        button(workbench, "查看审批")->click();
+        const bool single = approvalView->selectedRequest().value("approval_id") == "one";
+        approvalView->updateItems({a}, false, false);
+        const bool empty = approvalView->tableWidget()->topLevelItemCount() == 0 && !approvalView->allowButton()->isEnabled();
+        button(approvalView, "全部请求")->click();
+        const bool all = approvalView->tableWidget()->topLevelItemCount() == 1;
+        navigation->setCurrentRow(PageWorkbench);
+        auto *start = button(this, "发起新任务");
+        bool copiedNew = false;
+        if (start && start->isVisible() && isolatedClipboard) {
+            QTimer::singleShot(0, this, []() {
+                auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+                if (!dialog) return;
+                auto *executor = dialog->findChild<QComboBox *>("newTaskExecutor");
+                auto *buttons = dialog->findChild<QDialogButtonBox *>();
+                if (!executor || !buttons) { dialog->reject(); return; }
+                executor->setCurrentText("codex:cli");
+                buttons->button(QDialogButtonBox::Ok)->click();
+            });
+            start->click();
+            const auto prompt = QApplication::clipboard()->text();
+            copiedNew = prompt.contains("codex:cli") && prompt.contains("fixture-chat")
+                && !prompt.contains("cursor:cli") && workbench->selectedTaskId() == "fixture-task";
+        }
+        workbench->setState({});
+        workbench->setState({{"project", "project-B"}, {"workbench", QJsonObject{
+            {"tasks", QJsonArray{task}}, {"agents", QJsonArray{controller}}}}});
+        bool clean = true;
+        for (auto *editor : workbench->findChildren<QPlainTextEdit *>())
+            clean &= !editor->toPlainText().contains("fixture-a1");
+        return {{"new_task_changes_executor", isolatedClipboard ? copiedNew : start != nullptr},
+                {"same_task_new_project_clears_detail", clean}, {"approval_scope_after_refresh", refreshScoped}, {"return_to_task", returned},
+                {"only_matching_request", single}, {"resolved_task_empty", empty}, {"all_requests", all},
+                {"dispatch_context", guide && chat && templateAvailable && templateContent}, {"historical_attempt", attempt}, {"scoped_approvals", scoped}};
+    }
+
+    void inspectProjectSwitch(const QJsonObject &detail) {
+        const auto target = QDir::fromNativeSeparators(qEnvironmentVariable("CONDUCTOR_SMOKE_SWITCH_TO"));
+        if (target.isEmpty()) return;
+        const auto task = detail.value("task").toObject();
+        if (task.value("task_id") != "t1") return;
+        auto *routeList = routing->findChild<QComboBox *>();
+        if (switchSmoke.isEmpty() && task.value("title") == "from-project-a") {
+            workbench->inspectTranscript("t1-a1");
+            workbench->setTranscript({{"task_id", "t1"}, {"attempt_id", "t1-a1"}, {"messages", QJsonArray{
+                QJsonObject{{"kind","final"}, {"text","from-project-a"}}}}});
+            switchSmoke["source_loaded"] = routeList->count() > 0 && workbench->visibleTranscriptAttempt() == "t1-a1";
+            switchProject(target);
+            bool clean = true;
+            for (auto *editor : workbench->findChildren<QPlainTextEdit *>())
+                clean &= !editor->toPlainText().contains("from-project-a");
+            switchSmoke["cleared_at_start"] = clean && routeList->count() == 0 && workbench->selectedTaskId().isEmpty();
+        } else if (!switchSmoke.isEmpty() && task.value("title") == "from-project-b") {
+            switchSmoke["destination_loaded"] = currentProject == target && projectPathHint->fullValue() == target
+                && workbench->selectedTaskId() == "t1" && routeList->count() == 1;
+            QDir().mkpath(smokeOutput);
+            QFile result(smokeOutput + "/project-switch.json");
+            if (result.open(QIODevice::WriteOnly)) result.write(QJsonDocument(switchSmoke).toJson());
+        }
+    }
+
     void loadTask(const QString &id) {
         if (id.isEmpty() || id == loadingTask || restarting || switchingProject) return;
         const auto requestId = ++detailRequestId;
@@ -562,6 +700,7 @@ class Window : public ChromeWindow {
             loadingTask.clear();
             if (selectedTask == id && !switchingProject && !restarting) {
                 workbench->setTaskDetail(value);
+                if (!smokeOutput.isEmpty()) inspectProjectSwitch(value);
                 if (smokeTranscript.size() == 2 && smokeTranscript[0] == id)
                     workbench->inspectTranscript(smokeTranscript[1]);
             }
@@ -573,11 +712,12 @@ class Window : public ChromeWindow {
         const auto attempt = workbench->visibleTranscriptAttempt();
         if (task.isEmpty() || attempt.isEmpty() || loadingTranscript || switchingProject || restarting) return;
         loadingTranscript = true;
-        const auto project = currentProject;
+        const auto generation = projectGeneration;
         request("GET", "/api/task/transcript?id=" + QUrl::toPercentEncoding(task)
-            + "&attempt=" + QUrl::toPercentEncoding(attempt), {}, [this, project](const QJsonObject &value) {
+            + "&attempt=" + QUrl::toPercentEncoding(attempt), {}, [this, generation](const QJsonObject &value) {
+            if (generation != projectGeneration) return;
             loadingTranscript = false;
-            if (project != currentProject || switchingProject || restarting) return;
+            if (switchingProject || restarting) return;
             workbench->setTranscript(value);
             if (smokeTranscript.size() != 2 || value.value("attempt_id").toString() != smokeTranscript[1]
                     || workbench->visibleTranscriptAttempt() != smokeTranscript[1]) return;
@@ -727,12 +867,18 @@ public:
         projectSwitcher->setMenu(projectMenu);
         projectSwitcher->setMinimumHeight(30);
         projectSwitcher->setAccessibleName("切换项目工作区");
-        auto *projectPathHint = new ElidedLabel;
         projectPathHint->setObjectName("muted");
         projectPathHint->setTextInteractionFlags(Qt::TextSelectableByMouse);
         projectPathHint->setText(currentProject);
         projectRow->addWidget(projectSwitcher, 0);
         projectRow->addWidget(projectPathHint, 1);
+        projectRow->addWidget(newTask);
+        connect(newTask, &QPushButton::clicked, this, [this]() {
+            const auto prompt = workbench->newTaskTemplate(currentProject);
+            if (prompt.isEmpty()) return;
+            QApplication::clipboard()->setText(prompt);
+            notify("任务模板已复制，请粘贴到所选主控聊天发送。", "success");
+        });
         contentLayout->addLayout(projectRow);
         updateProjectMenu();
 
@@ -771,7 +917,15 @@ public:
             notify("已定位到任务：" + taskId, "info");
         };
 
-        routing->taskRequested = dependenciesView->openTaskRequested;
+        approvalView->taskRequested = dependenciesView->openTaskRequested;
+        workbench->approvalsRequested = [this](QString task) {
+            navigation->setCurrentRow(PageApprovals);
+            approvalView->focusTask(task);
+        };
+        routing->taskRequested = [this](QString task, QString attempt) {
+            navigation->setCurrentRow(PageWorkbench);
+            workbench->openAttempt(task, attempt);
+        };
         auto *settingsTabs = new QTabWidget;
         settingsTabs->addTab(diagnosticsView, "运行与诊断");
 
@@ -818,6 +972,7 @@ public:
         // Navigation & shortcuts
         connect(navigation, &QListWidget::currentRowChanged, pages, &QStackedWidget::setCurrentIndex);
         connect(navigation, &QListWidget::currentRowChanged, this, [this, title](int row) {
+            if (row != PageApprovals && approvalView->scoped()) approvalView->focusTask({});
             if (row >= 0) title->setText(navigation->item(row)->data(Qt::UserRole).toString());
         });
         workbench->taskSelected = [this](const QString &id) { selectedTask = id; loadTask(id); };

@@ -6,6 +6,12 @@ Codex 配置热切换沿用 `tests/test_codex_executor_and_models.py`。桌面�
 
 桌面停止操作沿用 `tests/test_panel.py` 和 `tests/test_codex_executor_and_models.py`。交互式 Windows 桌面先运行 `scripts/build-desktop.ps1 -Deploy`，设置 `CONDUCTOR_TEST_NATIVE_STOP=1` 后运行 `pytest tests/test_panel.py -k agent_opens_desktop`，实际从 MCP 调用拉起 Qt 窗口、复用该窗口、点击停止按钮并核验测试 CLI 退出。常规测试关闭桌面自启并覆盖停止路由、过期尝试和执行进程树收尾。
 
+## 工作台派发、尝试与审批跳转
+
+复用原生 Qt 的 `--smoke-output` 入口，设置 `CONDUCTOR_SMOKE_WORKFLOW=1`，使用隔离项目并指定 `--smoke-close-ms 8000`。检查输出目录中的 `workflow.json` 各值均为 true。此模式在窗口内注入主控、两次尝试与多个审批请求，点击路由和审批按钮，覆盖延迟加载历史尝试、刷新筛选、空态、返回任务和恢复完整列表。同时覆盖新任务模板改选执行端与跨项目同名任务详情清理。离屏平台还会读取实际复制的模板。无需启动模型或提交审批。
+
+真实项目切换可在同一桌面入口设置 CONDUCTOR_SMOKE_SWITCH_TO 为隔离项目 B 的绝对路径，从隔离项目 A 启动。两份账本各含任务 t1 和一次尝试 t1-a1，标题分别为 from-project-a、from-project-b。检查 project-switch.json 的源项目加载、切换时立即清空、目标项目回读三项结果。
+
 ## 2026-11-30 Codex 派发到真实 Cursor CLI
 
 - 在 `.run-data/live/cursor-transcript-20261130/project` 的隔离账本，当前真实 Codex 聊天通过 Conductor MCP 把同一任务的两个尝试派发至已登录的 Windows Cursor CLI。主控核对首轮的 `PREVIEW 21` 并退回整改，第二轮独立复验 `RESULT 21` 后验收。
