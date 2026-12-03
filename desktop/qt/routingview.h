@@ -8,13 +8,17 @@ class RouteArrowWidget : public QWidget {
     QString statusText = "等待派发";
     QColor lineColor = QColor("#69b1ff");
     QVariantAnimation flowAnimation;
+    QString routeKey;
+    bool awaitingReply = false;
+    bool returning = false;
 
 protected:
     void paintEvent(QPaintEvent *) override;
+    void hideEvent(QHideEvent *event) override;
 
 public:
     explicit RouteArrowWidget(QWidget *parent = nullptr);
-    void setFlow(const QString &mode, const QString &status, const QColor &color, bool active);
+    void setFlow(const QString &mode, const QString &status, const QColor &color, const QString &key, bool running, bool completed);
 };
 
 class RoutingView : public QWidget {

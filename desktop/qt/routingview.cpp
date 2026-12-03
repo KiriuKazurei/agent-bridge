@@ -1,24 +1,50 @@
 #include "routingview.h"
 #include "bridgehelpers.h"
 #include "theme.h"
+#include <cmath>
+#ifdef Q_OS_WIN
+#include <qt_windows.h>
+#endif
 
 RouteArrowWidget::RouteArrowWidget(QWidget *parent) : QWidget(parent) {
     setMinimumSize(140, 84);
     flowAnimation.setStartValue(0.0);
     flowAnimation.setEndValue(1.0);
-    flowAnimation.setDuration(1400);
-    flowAnimation.setLoopCount(-1);
+    flowAnimation.setDuration(1260);
     connect(&flowAnimation, &QVariantAnimation::valueChanged, this, [this] { update(); });
+    connect(&flowAnimation, &QVariantAnimation::finished, this, [this] { update(); });
     setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Expanding);
 }
 
-void RouteArrowWidget::setFlow(const QString &mode, const QString &status, const QColor &color, bool active) {
+void RouteArrowWidget::setFlow(const QString &mode, const QString &status, const QColor &color,
+                               const QString &key, bool running, bool completed) {
+    const bool same = !key.isEmpty() && key == routeKey;
+    const bool send = running && (!same || !awaitingReply);
+    const bool reply = same && awaitingReply && completed;
     modeText = mode;
     statusText = status;
     lineColor = color;
-    if (active && flowAnimation.state() != QAbstractAnimation::Running) flowAnimation.start();
-    if (!active) flowAnimation.stop();
+    routeKey = key;
+    awaitingReply = running;
+    if (send || reply) {
+        flowAnimation.stop();
+        returning = reply;
+        bool motion = style()->styleHint(QStyle::SH_Widget_Animate, nullptr, this);
+#ifdef Q_OS_WIN
+        BOOL enabled = TRUE;
+        if (SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &enabled, 0))
+            motion = motion && enabled;
+#endif
+        if (motion && isVisible()) flowAnimation.start();
+    } else if (!same || (!running && !(returning && completed))) {
+        flowAnimation.stop();
+    }
     update();
+}
+
+void RouteArrowWidget::hideEvent(QHideEvent *event) {
+    flowAnimation.stop();
+    QWidget::hideEvent(event);
 }
 
 void RouteArrowWidget::paintEvent(QPaintEvent *) {
@@ -41,15 +67,32 @@ void RouteArrowWidget::paintEvent(QPaintEvent *) {
     p.setPen(lineColor);
     p.drawText(pillRect, Qt::AlignCenter, modeText);
 
-    p.setPen(QPen(lineColor, 2.5, Qt::SolidLine, Qt::RoundCap));
+    const bool flying = flowAnimation.state() == QAbstractAnimation::Running;
+    const qreal t = flowAnimation.currentValue().toReal();
+    const qreal direction = returning ? -1.0 : 1.0;
+    QColor wire = lineColor;
+    wire.setAlphaF(awaitingReply || flying ? .65 : .4);
+    QPen rail(wire, 1.5, Qt::SolidLine, Qt::RoundCap);
+    rail.setDashPattern({2.0, 3.5});
+    rail.setDashOffset(flying ? -direction * t * 11 : 0);
+    p.setPen(rail);
     p.drawLine(left, cy, right, cy);
-    QPolygonF head;
-    head << QPointF(right + 6, cy) << QPointF(right - 4, cy - 6) << QPointF(right - 4, cy + 6);
-    p.setBrush(lineColor);
     p.setPen(Qt::NoPen);
-    p.drawPolygon(head);
-    if (flowAnimation.state() == QAbstractAnimation::Running) {
-        p.drawEllipse(QPointF(left + (right - left) * flowAnimation.currentValue().toDouble(), cy), 3.5, 3.5);
+    p.setBrush(lineColor);
+    p.drawEllipse(QPointF(left, cy), 2.5, 2.5);
+    p.drawEllipse(QPointF(right, cy), awaitingReply ? 4 : 2.5, awaitingReply ? 4 : 2.5);
+    if (flying) {
+        const qreal travel = t * t * (3 - 2 * t);
+        const qreal x = left + (right - left) * (returning ? 1 - travel : travel);
+        const qreal lift = std::sin(3.14159265 * t);
+        p.save();
+        p.translate(x, cy - 4 * lift);
+        p.rotate(-direction * 6 * lift);
+        p.setBrush(lineColor.lighter(150));
+        p.drawRoundedRect(QRectF(-9, -6, 18, 12), 2, 2);
+        p.setPen(QPen(QColor("#253043"), 1.4, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        p.drawPolyline(QPolygonF{QPointF(-7.5, -4), QPointF(0, 1.5), QPointF(7.5, -4)});
+        p.restore();
     }
 
     QFont subFont = font();
@@ -529,7 +572,7 @@ void RoutingView::renderAll() {
         selectedTaskId.clear();
         lastNewestTaskId_.clear();
         activeStatuses.clear();
-        arrowWidget->setFlow({}, {}, {}, false);
+        arrowWidget->setFlow({}, {}, {}, {}, false, false);
         heroCard->hide();
         emptyHero->show();
         return;
@@ -618,7 +661,8 @@ void RoutingView::renderHero(const QJsonObject &record) {
     else if (status == "completed") arrowColor = QColor(Theme::success);
     else if (status == "failed" || status == "cancelled") arrowColor = QColor(Theme::danger);
     const QString modeTag = mode == "CLI" ? "CLI 直拉" : "MCP 托管";
-    arrowWidget->setFlow(modeTag, BridgeUi::statusText(status), arrowColor, active);
+    arrowWidget->setFlow(modeTag, BridgeUi::statusText(status), arrowColor, taskId + "/" + record.value("attempt_id").toString(),
+                         status == "running", status == "completed");
 
     const QString eHost = record.value("executor_host").toString();
     const QString eModel = BridgeUi::formatModelDisplay(
