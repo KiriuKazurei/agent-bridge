@@ -293,19 +293,47 @@ def _read_tail(path: Path, max_lines: int = 300, max_bytes: int = 256 * 1024) ->
         return "", size, stat.st_mtime
 
 
+def _terminate_pid_win32(pid: int) -> None:
+    import ctypes
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel.OpenProcess.restype = ctypes.c_void_p
+    kernel.TerminateProcess.argtypes = [ctypes.c_void_p, wintypes.UINT]
+    kernel.TerminateProcess.restype = wintypes.BOOL
+    kernel.CloseHandle.argtypes = [ctypes.c_void_p]
+    kernel.CloseHandle.restype = wintypes.BOOL
+
+    handle = kernel.OpenProcess(0x0001, False, int(pid))  # PROCESS_TERMINATE
+    if not handle:
+        return
+    try:
+        kernel.TerminateProcess(ctypes.c_void_p(handle), 1)
+    finally:
+        kernel.CloseHandle(ctypes.c_void_p(handle))
+
+
 def _force_kill_pid(pid: int | None) -> None:
     if not pid or pid <= 0:
         return
     if os.name == "nt":
+        killed = False
         try:
-            subprocess.run(
+            res = subprocess.run(
                 ["taskkill", "/PID", str(pid), "/T", "/F"],
                 capture_output=True,
-                timeout=5,
+                timeout=1.5,
                 check=False,
             )
+            killed = res.returncode == 0
         except (OSError, subprocess.TimeoutExpired):
-            pass
+            killed = False
+        if not killed:
+            try:
+                _terminate_pid_win32(int(pid))
+            except OSError:
+                pass
     else:
         try:
             os.killpg(pid, signal.SIGKILL)
@@ -746,11 +774,15 @@ class ExecutorManager:
         ) or task
 
     def shutdown_owned(self, *, reason: str = "所属 MCP 实例已退出，任务已中止") -> list[dict[str, Any]]:
-        """Cancel all active attached tasks owned by this manager instance."""
+        """Cancel all active attached CLI tasks owned by this manager instance (MCP queued tasks untouched)."""
         if not self.owner_instance:
             return []
         cancelled: list[dict[str, Any]] = []
-        for task in self.store.list_owned_active(self.owner_instance, lifecycle="attached"):
+        for task in self.store.list_owned_active(
+            self.owner_instance,
+            lifecycle="attached",
+            executor_mode="cli",
+        ):
             try:
                 cancelled.append(self.cancel(task["task_id"], reason=reason))
             except BridgeError:

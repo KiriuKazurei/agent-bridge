@@ -280,29 +280,22 @@ class BridgeStore:
         owner_instance: str,
         *,
         lifecycle: str | None = None,
+        executor_mode: str | None = None,
     ) -> list[dict[str, Any]]:
         owner = (owner_instance or "").strip()
         if not owner:
             return []
+        clauses = ["owner_instance = ?", "status IN ('queued', 'running')"]
+        params: list[Any] = [owner]
+        if lifecycle:
+            clauses.append("lifecycle = ?")
+            params.append(lifecycle.strip().lower())
+        if executor_mode:
+            clauses.append("executor_mode = ?")
+            params.append(executor_mode.strip().lower())
+        sql = f"SELECT * FROM tasks WHERE {' AND '.join(clauses)} ORDER BY created_at DESC"
         with self._connect() as conn:
-            if lifecycle:
-                rows = conn.execute(
-                    """
-                    SELECT * FROM tasks
-                    WHERE owner_instance = ? AND lifecycle = ? AND status IN ('queued', 'running')
-                    ORDER BY created_at DESC
-                    """,
-                    (owner, lifecycle.strip().lower()),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    """
-                    SELECT * FROM tasks
-                    WHERE owner_instance = ? AND status IN ('queued', 'running')
-                    ORDER BY created_at DESC
-                    """,
-                    (owner,),
-                ).fetchall()
+            rows = conn.execute(sql, params).fetchall()
         return [_row_to_task(r) for r in rows if r is not None]
 
     def update_task(self, task_id: str, **fields: Any) -> dict[str, Any] | None:

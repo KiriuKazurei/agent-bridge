@@ -136,6 +136,7 @@ class BridgeBackend:
                 caller_host=str(body.get("caller_host", "gui")),
                 caller_model=str(body.get("caller_model", "Desktop GUI")),
                 caller_session_id=str(body.get("caller_session_id", "")),
+                lifecycle=str(body.get("lifecycle") or "detached"),
             )
             return 200, {"ok": True, "task": task}
         if path == "/api/tasks/cancel":
@@ -150,6 +151,7 @@ class BridgeBackend:
                 model=body.get("model"),
                 provider=body.get("provider"),
                 reasoning_effort=body.get("reasoning_effort"),
+                lifecycle=str(body.get("lifecycle") or "detached"),
             )
             return 200, {"ok": True, "task": task}
         if path == "/api/tasks/delete":

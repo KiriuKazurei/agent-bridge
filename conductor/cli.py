@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sys
+import time
 import uuid
 from pathlib import Path
 from typing import Any, NoReturn
@@ -18,6 +20,7 @@ EXIT_OK = 0
 EXIT_TASK_FAILED = 1
 EXIT_INVALID_ARGS = 2
 EXIT_TIMEOUT = 3
+_WAIT_SLICE_SECONDS = 300
 
 
 class _JsonArgumentParser(argparse.ArgumentParser):
@@ -84,7 +87,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_wait = sub.add_parser("wait", help="有界等待一个或多个任务完成")
     p_wait.add_argument("task_ids", nargs="+", help="要等待的任务 ID 列表")
-    p_wait.add_argument("--timeout", type=int, default=30, help="等待超时秒数（1-300）")
+    p_wait.add_argument("--timeout", type=int, default=30, help="等待超时秒数（支持 >300s，内部自动分段等待）")
     p_wait.add_argument("--project", dest="project_path", default="", help="项目根目录路径")
 
     p_cancel = sub.add_parser("cancel", help="中止指定任务")
@@ -102,6 +105,29 @@ def _build_parser() -> argparse.ArgumentParser:
     p_probe.add_argument("--project", dest="project_path", default="", help="项目根目录路径")
 
     return parser
+
+
+def _wait_bounded(
+    server: BridgeMcpServer,
+    task_ids: list[str],
+    total_seconds: int,
+    *,
+    project_path: str | None = None,
+    slice_seconds: int = _WAIT_SLICE_SECONDS,
+) -> dict[str, Any]:
+    """Wait up to total_seconds by slicing into bridge_wait calls (which cap at 300s each)."""
+    if total_seconds <= 0:
+        raise BridgeError("invalid_args", "等待超时秒数必须大于 0")
+    deadline = time.monotonic() + total_seconds
+    base_args: dict[str, Any] = {"task_ids": task_ids}
+    if project_path:
+        base_args["project_path"] = project_path
+    while True:
+        remaining = deadline - time.monotonic()
+        chunk = max(1, min(slice_seconds, int(math.ceil(remaining))))
+        waited = server.call_tool("bridge_wait", {**base_args, "timeout_seconds": chunk})
+        if not waited.get("timed_out") or time.monotonic() >= deadline:
+            return waited
 
 
 def _terminal_exit_code(tasks: list[dict[str, Any]]) -> int:
@@ -164,14 +190,7 @@ def run_cli(argv: list[str] | None = None, *, cli_runner=None) -> int:
 
             task_id = dispatched["task"]["task_id"]
             try:
-                waited = server.call_tool(
-                    "bridge_wait",
-                    {
-                        "task_ids": [task_id],
-                        "timeout_seconds": wait_seconds,
-                        **({"project_path": project_path} if project_path else {}),
-                    },
-                )
+                waited = _wait_bounded(server, [task_id], wait_seconds, project_path=project_path)
             except KeyboardInterrupt:
                 server.shutdown(reason="CLI 被中断 (Ctrl+C)，任务已中止")
                 _emit_json({"error": "interrupted", "task_id": task_id, "message": "已中断并中止 attached 任务"}, stream=sys.stderr)
@@ -179,7 +198,10 @@ def run_cli(argv: list[str] | None = None, *, cli_runner=None) -> int:
 
             if waited.get("timed_out"):
                 if effective_lifecycle == "attached":
-                    server.shutdown(reason="CLI 等待超时退出，attached 任务已中止")
+                    cancelled = server.shutdown(reason="CLI 等待超时退出，attached 任务已中止")
+                    if cancelled:
+                        by_id = {t["task_id"]: t for t in cancelled}
+                        waited["tasks"] = [by_id.get(t["task_id"], t) for t in (waited.get("tasks") or [])]
                 _emit_json(waited)
                 return EXIT_TIMEOUT
 
@@ -205,10 +227,7 @@ def run_cli(argv: list[str] | None = None, *, cli_runner=None) -> int:
             return EXIT_OK
 
         if args.command == "wait":
-            tool_args = {"task_ids": args.task_ids, "timeout_seconds": args.timeout}
-            if project_path:
-                tool_args["project_path"] = project_path
-            waited = server.call_tool("bridge_wait", tool_args)
+            waited = _wait_bounded(server, args.task_ids, int(args.timeout), project_path=project_path)
             _emit_json(waited)
             if waited.get("timed_out"):
                 return EXIT_TIMEOUT

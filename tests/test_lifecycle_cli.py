@@ -378,7 +378,7 @@ def test_cli_end_to_end_commands(tmp_path: Path):
     assert res_stdin.returncode == 0, res_stdin.stderr
     assert json.loads(res_stdin.stdout)["tasks"][0]["prompt"] == "prompt from stdin"
 
-    # 3. dispatch --wait timeout returns exit 3 and cancels attached task
+    # 3. dispatch --wait timeout returns exit 3, cancels attached task, and reports fresh cancelled status
     res_to = _run_cli(
         ["dispatch", "--executor", "claude", "--mode", "cli", "--prompt", "slow", "--project", str(tmp_path), "--wait", "1"],
         bin_path=slow_cli,
@@ -386,6 +386,7 @@ def test_cli_end_to_end_commands(tmp_path: Path):
     assert res_to.returncode == 3, res_to.stderr
     data_to = json.loads(res_to.stdout)
     assert data_to["timed_out"] is True
+    assert data_to["tasks"][0]["status"] == "cancelled"
     to_task_id = data_to["tasks"][0]["task_id"]
     to_after = BridgeStore(tmp_path).get_task(to_task_id)
     assert to_after is not None and to_after["status"] == "cancelled"
@@ -419,3 +420,96 @@ def test_cli_end_to_end_commands(tmp_path: Path):
     res_probe = _run_cli(["probe", "--project", str(tmp_path)], bin_path=quick_cli)
     assert res_probe.returncode == 0
     assert "probe" in json.loads(res_probe.stdout)
+
+
+def test_mcp_shutdown_does_not_cancel_queued_mcp_tasks(tmp_path: Path):
+    """Issue 1: MCP shutdown must only cancel owned attached CLI tasks, never queued MCP tasks."""
+    from conductor.mcp_server import BridgeMcpServer
+
+    server = BridgeMcpServer(default_project=tmp_path)
+    queued = server.call_tool(
+        "bridge_dispatch",
+        {"executor": "cursor", "mode": "mcp", "prompt": "queued mcp work"},
+    )["task"]
+    assert queued["status"] == "queued"
+    assert queued["lifecycle"] == "attached"
+
+    server.shutdown()
+    after = BridgeStore(tmp_path).get_task(queued["task_id"])
+    assert after is not None
+    assert after["status"] == "queued"
+
+
+def test_cli_wait_slices_beyond_300s():
+    """Issue 2: _wait_bounded must loop across slices instead of stopping at the 300s MCP cap."""
+    from conductor.cli import _wait_bounded
+
+    calls: list[int] = []
+
+    class _FakeServer:
+        def call_tool(self, name: str, args: dict):
+            assert name == "bridge_wait"
+            calls.append(int(args["timeout_seconds"]))
+            if len(calls) < 3:
+                return {"completed": False, "timed_out": True, "tasks": [{"task_id": "t-1", "status": "running"}]}
+            return {"completed": True, "timed_out": False, "tasks": [{"task_id": "t-1", "status": "completed"}]}
+
+    res = _wait_bounded(_FakeServer(), ["t-1"], total_seconds=700, slice_seconds=300)
+    assert res["completed"] is True
+    assert len(calls) == 3
+    assert calls[0] == 300 and calls[1] == 300 and calls[2] == 300
+
+
+def test_panel_rerun_defaults_to_detached(tmp_path: Path):
+    """Issue 3: Desktop GUI rerun must default to detached even if the original MCP task was attached."""
+    from conductor.mcp_server import BridgeMcpServer
+    from conductor.panel import BridgeBackend
+
+    def fake_runner(task):
+        return {"exit_code": 0, "stdout": "done", "stderr": ""}
+
+    mcp = BridgeMcpServer(default_project=tmp_path, cli_runner=fake_runner)
+    orig = mcp.call_tool(
+        "bridge_dispatch",
+        {"executor": "codex", "mode": "cli", "prompt": "orig attached"},
+    )["task"]
+    assert orig["lifecycle"] == "attached"
+
+    backend = BridgeBackend(tmp_path, cli_runner=fake_runner)
+    try:
+        code, payload = backend.handle_post("/api/tasks/rerun", {"task_id": orig["task_id"]})
+        assert code == 200
+        assert payload["task"]["lifecycle"] == "detached"
+    finally:
+        backend.close()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows _force_kill_pid fallback verification")
+def test_force_kill_pid_falls_back_when_taskkill_times_out(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Issue 5: when taskkill times out or fails, _force_kill_pid must fall back to Win32 TerminateProcess."""
+    import conductor.executors as executors_mod
+
+    child_pid_file = tmp_path / "fallback_child.pid"
+    fake_cli = _make_fake_cli(
+        tmp_path,
+        "fallback_sleeper",
+        f"import os, time, pathlib\npathlib.Path({str(child_pid_file)!r}).write_text(str(os.getpid()), encoding='utf-8')\ntime.sleep(30)\n",
+    )
+    monkeypatch.setenv("BRIDGE_CLAUDE_BIN", str(fake_cli))
+
+    store = BridgeStore(tmp_path)
+    mgr = ExecutorManager(store, default_lifecycle="detached", start_watcher=False)
+    task = mgr.dispatch(prompt="fallback kill test", executor_host="claude", mode="cli")
+
+    assert _wait_until(lambda: child_pid_file.is_file() and child_pid_file.read_text().strip().isdigit(), timeout=6.0)
+    child_pid = int(child_pid_file.read_text().strip())
+    assert process_state(child_pid) == "present"
+
+    def _timeout_run(*args, **kwargs):
+        raise subprocess.TimeoutExpired(cmd="taskkill", timeout=1.5)
+
+    monkeypatch.setattr(executors_mod.subprocess, "run", _timeout_run)
+    executors_mod._force_kill_pid(task["pid"])
+
+    assert _wait_until(lambda: process_state(task["pid"]) == "exited", timeout=5.0)
+    assert _wait_until(lambda: process_state(child_pid) == "exited", timeout=5.0)
