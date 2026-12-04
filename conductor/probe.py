@@ -19,6 +19,7 @@ from urllib.parse import unquote
 
 from conductor.codex_status import native_codex_status
 from conductor.executors import extract_latest_progress, extract_result_text, resolve_cli_binary, SUPPORTED_HOSTS
+from conductor.lifecycle import read_exit_record, reconcile_task
 from conductor.store import BridgeStore
 
 DEFAULT_INTERVAL = 3.0
@@ -309,6 +310,14 @@ class ActiveProbe:
                 base["detail"] = latest_line
 
         if proc == "exited" and status == "running":
+            if read_exit_record(task) is not None:
+                reconciled = reconcile_task(self.store, task, result_extractor=extract_result_text)
+                self._missing_counts.pop(task_id, None)
+                base["status"] = reconciled.get("status", status)
+                base["health"] = "done"
+                base["detail"] = reconciled.get("progress_text") or "已通过退出记录对账"
+                return base
+
             count = self._missing_counts.get(task_id, 0) + 1
             self._missing_counts[task_id] = count
             base["health"] = "exited"
@@ -317,6 +326,29 @@ class ActiveProbe:
             if count >= 2:
                 latest_task = self.store.get_task(task_id)
                 if latest_task and latest_task["status"] == "running":
+                    if read_exit_record(latest_task) is not None:
+                        reconciled = reconcile_task(self.store, latest_task, result_extractor=extract_result_text)
+                        self._missing_counts.pop(task_id, None)
+                        base["status"] = reconciled.get("status", status)
+                        base["health"] = "done"
+                        base["detail"] = reconciled.get("progress_text") or "已通过退出记录对账"
+                        return base
+                    owner_pid = latest_task.get("owner_pid")
+                    if (
+                        latest_task.get("lifecycle") == "attached"
+                        and owner_pid
+                        and process_state(int(owner_pid)) == "exited"
+                    ):
+                        self.store.update_task(
+                            task_id,
+                            status="cancelled",
+                            progress_text="所属调用方已退出，任务随之终止",
+                            finished_at=now,
+                        )
+                        base["status"] = "cancelled"
+                        base["health"] = "done"
+                        base["detail"] = "所属调用方已退出，任务随之终止"
+                        return base
                     stdout_p = Path(latest_task["stdout_path"])
                     stderr_p = Path(latest_task["stderr_path"])
                     out_t = stdout_p.read_text(encoding="utf-8", errors="replace") if stdout_p.is_file() else ""

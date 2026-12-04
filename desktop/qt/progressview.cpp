@@ -13,6 +13,7 @@ ProgressView::ProgressView(QWidget *parent) : QWidget(parent) {
     heading->setObjectName("taskHeading");
     taskPicker->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     autoScroll->setChecked(true);
+    taskPicker->setAccessibleName("选择任务");
     auto *refreshBtn = new QPushButton("刷新日志");
     topBar->addWidget(heading);
     topBar->addSpacing(12);
@@ -78,7 +79,34 @@ ProgressView::ProgressView(QWidget *parent) : QWidget(parent) {
     summarySplit->setStretchFactor(0, 1);
     summarySplit->setStretchFactor(1, 2);
 
-    tabs->addTab(stdoutEdit, "实时输出 (stdout)");
+    eventList->setHeaderLabels({"类型", "状态", "摘要"});
+    eventList->setRootIsDecorated(false);
+    eventList->setUniformRowHeights(true);
+    eventList->setSelectionMode(QAbstractItemView::SingleSelection);
+    eventList->setAccessibleName("执行事件");
+    eventList->setColumnWidth(0, 78);
+    eventList->setColumnWidth(1, 84);
+    eventDetail->setReadOnly(true);
+    eventDetail->setAccessibleName("事件详情");
+    auto *detailBox = new QWidget;
+    auto *detailLayout = new QVBoxLayout(detailBox);
+    detailLayout->setContentsMargins(0, 4, 0, 0);
+    auto *detailTitle = new QLabel("事件详情");
+    detailTitle->setObjectName("paneTitle");
+    detailLayout->addWidget(detailTitle);
+    detailLayout->addWidget(eventDetail, 1);
+    auto *activitySplit = new QSplitter(Qt::Vertical);
+    activitySplit->addWidget(eventList);
+    activitySplit->addWidget(detailBox);
+    activitySplit->setStretchFactor(0, 2);
+    activitySplit->setStretchFactor(1, 1);
+    emptyActivity->setAlignment(Qt::AlignCenter);
+    emptyActivity->setWordWrap(true);
+    emptyActivity->setObjectName("muted");
+    activityPage->addWidget(emptyActivity);
+    activityPage->addWidget(activitySplit);
+    tabs->addTab(activityPage, "执行动态");
+    tabs->addTab(stdoutEdit, "原始输出");
     tabs->addTab(stderrEdit, "错误日志 (stderr)");
     tabs->addTab(summarySplit, "任务指令与结果");
     root->addWidget(tabs, 1);
@@ -87,7 +115,7 @@ ProgressView::ProgressView(QWidget *parent) : QWidget(parent) {
         if (idx < 0) return;
         const QString id = taskPicker->itemData(idx).toString();
         if (id != currentTaskId) {
-            currentTaskId = id;
+            selectTask(id);
             if (taskSelected) taskSelected(id);
         }
     });
@@ -101,10 +129,92 @@ ProgressView::ProgressView(QWidget *parent) : QWidget(parent) {
         if (!currentTaskId.isEmpty() && rerunRequested) rerunRequested(currentTaskId);
     });
     connect(copyBtn, &QPushButton::clicked, this, [this] {
-        const QString content = tabs->currentIndex() == 1 ? stderrEdit->toPlainText() : stdoutEdit->toPlainText();
+        QString content;
+        if (tabs->currentWidget() == activityPage) {
+            QStringList blocks;
+            for (const auto &value : events) {
+                const auto event = value.toObject();
+                QStringList header{event["kind"].toString()};
+                if (!event["status"].toString().isEmpty()) header << event["status"].toString();
+                const QString body = event["detail"].toString();
+                if (!body.startsWith(event["summary"].toString())) header << event["summary"].toString();
+                blocks << header.join(" · ") + "\n" + body;
+            }
+            content = blocks.join("\n\n");
+        } else if (tabs->currentWidget() == stdoutEdit) content = stdoutEdit->toPlainText();
+        else if (tabs->currentWidget() == stderrEdit) content = stderrEdit->toPlainText();
+        else content = (promptEdit->toPlainText() + "\n\n" + resultEdit->toPlainText()).trimmed();
         QApplication::clipboard()->setText(content);
     });
+    connect(eventList, &QTreeWidget::currentItemChanged, this, [this] {
+        showEventDetail();
+        if (eventList->currentItem() && eventList->indexOfTopLevelItem(eventList->currentItem()) < events.size() - 1)
+            autoScroll->setChecked(false);
+    });
+    connect(autoScroll, &QCheckBox::toggled, this, [this](bool follow) {
+        if (follow && !events.isEmpty()) {
+            eventList->setCurrentItem(eventList->topLevelItem(events.size() - 1));
+            eventList->scrollToBottom();
+        }
+    });
+    stdoutEdit->setPlaceholderText("暂无标准输出");
+    stderrEdit->setPlaceholderText("暂无错误输出");
+    resultEdit->setPlaceholderText("尚无最终结果");
+    clearLogs();
     renderHeader();
+}
+
+void ProgressView::clearLogs() {
+    events = {};
+    eventList->clear();
+    eventDetail->clear();
+    activityPage->setCurrentWidget(emptyActivity);
+    emptyActivity->setText(currentTaskId.isEmpty() ? "暂无选中任务" : "正在读取执行记录…");
+    for (auto *editor : {stdoutEdit, stderrEdit, promptEdit, resultEdit}) editor->clear();
+}
+
+void ProgressView::showEventDetail() {
+    const int index = eventList->indexOfTopLevelItem(eventList->currentItem());
+    const QString detail = events.at(index).toObject()["detail"].toString();
+    if (eventDetail->toPlainText() != detail) eventDetail->setPlainText(detail);
+}
+
+void ProgressView::setEvents(const QJsonArray &items) {
+    const bool empty = items.isEmpty();
+    activityPage->setCurrentIndex(empty ? 0 : 1);
+    if (empty) {
+        emptyActivity->setText(currentTask["executor_mode"].toString() == "mcp"
+            ? "暂无标准输出，可在「任务指令与结果」查看 MCP 任务的回复。" : "暂无执行输出");
+    }
+    if (items == events) return;
+    const int oldIndex = eventList->indexOfTopLevelItem(eventList->currentItem());
+    const auto selected = events.at(oldIndex).toObject();
+    const int scroll = eventList->verticalScrollBar()->value();
+    const QSignalBlocker block(eventList);
+    events = items;
+    int nextIndex = qBound(0, oldIndex, qMax(0, int(items.size()) - 1));
+    for (int i = 0; i < items.size(); ++i) {
+        const auto event = items[i].toObject();
+        auto *row = eventList->topLevelItem(i);
+        if (!row) row = new QTreeWidgetItem(eventList);
+        const QString status = event["status"].toString();
+        row->setText(0, event["kind"].toString());
+        row->setText(1, status.isEmpty() ? QStringLiteral("—") : status);
+        row->setText(2, event["summary"].toString());
+        row->setForeground(1, QColor(status == "失败" ? Theme::danger : status == "进行中" ? Theme::primary
+                                     : status == "完成" ? Theme::success : Theme::secondary));
+        if (event == selected || (!event["id"].toString().isEmpty() && event["id"] == selected["id"]))
+            nextIndex = i;
+    }
+    while (eventList->topLevelItemCount() > items.size())
+        delete eventList->takeTopLevelItem(eventList->topLevelItemCount() - 1);
+    if (!empty) {
+        if (autoScroll->isChecked()) nextIndex = items.size() - 1;
+        eventList->setCurrentItem(eventList->topLevelItem(nextIndex));
+        if (autoScroll->isChecked()) eventList->scrollToBottom();
+        else eventList->verticalScrollBar()->setValue(scroll);
+    }
+    showEventDetail();
 }
 
 bool ProgressView::isSelectedActive() const {
@@ -114,7 +224,12 @@ bool ProgressView::isSelectedActive() const {
 
 void ProgressView::selectTask(const QString &taskId) {
     if (taskId.isEmpty()) return;
-    currentTaskId = taskId;
+    if (currentTaskId != taskId) {
+        currentTaskId = taskId;
+        currentTask = {};
+        currentProbe = {};
+        clearLogs();
+    }
     const int idx = taskPicker->findData(taskId);
     if (idx >= 0 && taskPicker->currentIndex() != idx) {
         const QSignalBlocker block(taskPicker);
@@ -131,6 +246,7 @@ void ProgressView::selectTask(const QString &taskId) {
 }
 
 void ProgressView::setTasks(const QJsonArray &tasks, const QJsonObject &probe) {
+    const QString previousId = currentTaskId;
     knownTasks = tasks;
     const auto executors = probe.value("executors").toObject();
 
@@ -179,15 +295,15 @@ void ProgressView::setTasks(const QJsonArray &tasks, const QJsonObject &probe) {
         }
     }
     currentProbe = executors.value(currentTaskId).toObject();
+    if (currentTaskId != previousId) clearLogs();
     renderHeader();
 }
 
 void ProgressView::setLogs(const QJsonObject &payload) {
     if (payload.isEmpty()) return;
     const auto task = payload.value("task").toObject();
-    if (!task.isEmpty() && task.value("task_id").toString() == currentTaskId) {
-        currentTask = task;
-    }
+    if (task.isEmpty() || task.value("task_id").toString() != currentTaskId) return;
+    currentTask = task;
     if (payload.contains("probe") && payload.value("probe").isObject()) {
         currentProbe = payload.value("probe").toObject();
     }
@@ -195,18 +311,17 @@ void ProgressView::setLogs(const QJsonObject &payload) {
 
     auto updateEditor = [this](QPlainTextEdit *edit, const QString &text) {
         if (edit->toPlainText() == text) return;
-        const bool shouldScroll = autoScroll->isChecked();
+        auto *bar = edit->verticalScrollBar();
+        const int previous = bar->value();
         edit->setPlainText(text);
-        if (shouldScroll) {
-            auto *bar = edit->verticalScrollBar();
-            bar->setValue(bar->maximum());
-        }
+        bar->setValue(autoScroll->isChecked() ? bar->maximum() : previous);
     };
 
     const QString out = payload.value("stdout").toString();
     const QString err = payload.value("stderr").toString();
-    updateEditor(stdoutEdit, out.isEmpty() ? QString("（暂无标准输出，若为 MCP 模式请查看任务指令与结果页）") : out);
-    updateEditor(stderrEdit, err.isEmpty() ? QString("（暂无错误输出）") : err);
+    setEvents(payload.value("events").toArray());
+    updateEditor(stdoutEdit, out);
+    updateEditor(stderrEdit, err);
 
     promptEdit->setPlainText(currentTask.value("prompt").toString());
     const QString res = currentTask.value("result_text").toString();
@@ -214,7 +329,7 @@ void ProgressView::setLogs(const QJsonObject &payload) {
     QString combined;
     if (!res.isEmpty()) combined += res;
     if (!errTxt.isEmpty()) combined += (combined.isEmpty() ? QString() : QString("\n\n--- 错误信息 ---\n")) + errTxt;
-    resultEdit->setPlainText(combined.isEmpty() ? QString("（尚无最终结果）") : combined);
+    if (resultEdit->toPlainText() != combined) resultEdit->setPlainText(combined);
 }
 
 void ProgressView::renderHeader() {

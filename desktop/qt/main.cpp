@@ -13,6 +13,7 @@
 #include "progressview.h"
 #include "routingview.h"
 #include "mcpdeployview.h"
+#include "versionsview.h"
 
 extern "C" {
 void *bridge_open(const char *, const char *, const char *, char **);
@@ -31,6 +32,7 @@ class Window : public ChromeWindow {
     static constexpr int PageProgress = 1;
     static constexpr int PageRouting = 2;
     static constexpr int PageMcp = 3;
+    static constexpr int PageVersions = 4;
 
     Runtime runtime;
     QString currentProject;
@@ -49,6 +51,7 @@ class Window : public ChromeWindow {
     ProgressView *progressView = new ProgressView;
     RoutingView *routingView = new RoutingView;
     McpDeployView *mcpView = new McpDeployView;
+    VersionsView *versionsView = new VersionsView;
 
     QToolButton *projectSwitcher = new QToolButton;
     QMenu *projectMenu = new QMenu;
@@ -61,8 +64,11 @@ class Window : public ChromeWindow {
     ToastOverlay *toast = nullptr;
 
     QJsonObject currentState;
+    QStringList syncedProjects;
+    bool hasSyncedProjects = false;
     bool loadingState = false;
     bool loadingLogs = false;
+    bool loadingVersions = false;
     bool restarting = false;
     bool switchingProject = false;
     quint64 generation = 0;
@@ -108,11 +114,15 @@ class Window : public ChromeWindow {
         projectSwitcher->setText(name.isEmpty() ? currentProject : name);
         projectPathHint->setText(currentProject);
         projectPathHint->setToolTip(currentProject);
-        const auto recent = Launcher::recentProjects();
+        QStringList recent = Launcher::recentProjects(syncedProjects);
+        const QString cleanedCurrent = QDir::cleanPath(currentProject);
+        if (!cleanedCurrent.isEmpty() && !recent.contains(cleanedCurrent, Qt::CaseInsensitive)) {
+            recent.prepend(cleanedCurrent);
+        }
         for (const auto &path : recent) {
             auto *act = projectMenu->addAction(QFileInfo(path).fileName() + "  —  " + path);
             act->setCheckable(true);
-            act->setChecked(QDir::cleanPath(path).compare(QDir::cleanPath(currentProject), Qt::CaseInsensitive) == 0);
+            act->setChecked(QDir::cleanPath(path).compare(cleanedCurrent, Qt::CaseInsensitive) == 0);
             connect(act, &QAction::triggered, this, [this, path] { switchProject(path); });
         }
         if (!recent.isEmpty()) projectMenu->addSeparator();
@@ -136,6 +146,7 @@ class Window : public ChromeWindow {
         if (restarting || switchingProject) return;
         switchingProject = true;
         ++generation;
+        loadingLogs = false;
         projectSwitcher->setEnabled(false);
         setStatusIndicator(false, "正在切换项目…");
 
@@ -212,6 +223,34 @@ class Window : public ChromeWindow {
             const auto routes = state.value("routes").toObject();
             const auto defaults = state.value("defaults").toObject();
             const auto mcp = state.value("mcp").toObject();
+            const auto recentArr = state.value("recent_projects").toArray();
+            QStringList incomingProjects;
+            for (const auto &entry : recentArr) {
+                const QString cleaned = QDir::cleanPath(entry.toString());
+                if (!cleaned.isEmpty() && !incomingProjects.contains(cleaned, Qt::CaseInsensitive)) {
+                    incomingProjects.append(cleaned);
+                }
+            }
+            if (incomingProjects != syncedProjects) {
+                QStringList newlyAdded;
+                if (hasSyncedProjects) {
+                    for (const auto &item : incomingProjects) {
+                        if (!syncedProjects.contains(item, Qt::CaseInsensitive)) {
+                            newlyAdded.append(item);
+                        }
+                    }
+                }
+                syncedProjects = incomingProjects;
+                if (!projectMenu->isVisible()) {
+                    updateProjectMenu();
+                }
+                if (newlyAdded.size() == 1) {
+                    notify("已自动收录新项目：" + QFileInfo(newlyAdded.first()).fileName(), "info");
+                } else if (newlyAdded.size() > 1) {
+                    notify(QString("已自动收录 %1 个新项目").arg(newlyAdded.size()), "info");
+                }
+            }
+            hasSyncedProjects = true;
 
             const int active = probe.value("summary").toObject().value("active_tasks").toInt();
             const int pid = state.value("service").toObject().value("pid").toInt();
@@ -236,10 +275,38 @@ class Window : public ChromeWindow {
         if (taskId.isEmpty() || loadingLogs || restarting || switchingProject) return;
         loadingLogs = true;
         const QByteArray route = "/api/task/logs?id=" + QUrl::toPercentEncoding(taskId) + "&tail=400";
-        request("GET", route, {}, [this](const QJsonObject &payload) {
+        request("GET", route, {}, [this, taskId](const QJsonObject &payload) {
             loadingLogs = false;
+            if (progressView->activeTaskId() != taskId) {
+                if (pages->currentIndex() == PageProgress) refreshLogs(progressView->activeTaskId());
+                return;
+            }
             if (!payload.contains("error")) {
                 progressView->setLogs(payload);
+            }
+        });
+    }
+
+    void refreshVersions(bool triggerRemoteCheck = false) {
+        if (loadingVersions || restarting || switchingProject) return;
+        loadingVersions = true;
+        if (triggerRemoteCheck) {
+            request("POST", "/api/versions/check", {{"check_remote", true}}, [this](const QJsonObject &res) {
+                loadingVersions = false;
+                if (res.contains("error")) {
+                    notify("检测版本失败：" + res.value("message").toString(), "danger");
+                    return;
+                }
+                if (res.contains("versions")) {
+                    versionsView->setState(res.value("versions").toObject());
+                }
+            });
+            return;
+        }
+        request("GET", "/api/versions", {}, [this](const QJsonObject &payload) {
+            loadingVersions = false;
+            if (!payload.contains("error")) {
+                versionsView->setState(payload);
             }
         });
     }
@@ -292,7 +359,7 @@ class Window : public ChromeWindow {
         brand->setVisible(!railCollapsed);
         subtitle->setVisible(!railCollapsed);
         railToggle->setIcon(Theme::icon(railCollapsed ? "menu-unfold" : "menu-fold"));
-        const QStringList names{"任务列表", "执行进度", "转发路由", "一键部署 MCP"};
+        const QStringList names{"任务列表", "执行进度", "转发路由", "一键部署 MCP", "版本管理"};
         for (int i = 0; i < navigation->count(); ++i) {
             navigation->item(i)->setText(railCollapsed ? QString() : names.at(i));
             navigation->item(i)->setToolTip(names.at(i));
@@ -306,6 +373,7 @@ class Window : public ChromeWindow {
             {PageProgress, "progress.png"},
             {PageRouting, "routing.png"},
             {PageMcp, "mcp.png"},
+            {PageVersions, "versions.png"},
         };
         for (const auto &entry : shots) {
             navigation->setCurrentRow(entry.first);
@@ -385,6 +453,7 @@ public:
             {"执行进度", "clock-circle"},
             {"转发路由", "swap"},
             {"一键部署 MCP", "api"},
+            {"版本管理", "appstore"},
         };
         for (const auto &item : navItems) {
             auto *row = new QListWidgetItem(Theme::icon(item.second), item.first);
@@ -408,6 +477,7 @@ public:
         projectSwitcher->setObjectName("projectSwitcher");
         projectSwitcher->setPopupMode(QToolButton::InstantPopup);
         projectSwitcher->setMenu(projectMenu);
+        connect(projectMenu, &QMenu::aboutToShow, this, [this] { updateProjectMenu(); });
         projectPathHint->setObjectName("muted");
         statusDot->setFixedSize(8, 8);
         connectionLabel->setObjectName("muted");
@@ -421,6 +491,7 @@ public:
         pages->addWidget(progressView);
         pages->addWidget(routingView);
         pages->addWidget(mcpView);
+        pages->addWidget(versionsView);
         rightLayout->addWidget(pages, 1);
 
         body->addWidget(rightPane, 1);
@@ -438,6 +509,8 @@ public:
                 refreshLogs(progressView->activeTaskId());
             } else if (idx == PageRouting && !routingView->hasLoadedModels()) {
                 routingView->fetchModelsRequested(routingView->selectedConfigHost());
+            } else if (idx == PageVersions) {
+                refreshVersions(!versionsView->hasLoaded());
             }
         });
         connect(railToggle, &QToolButton::clicked, this, [this] { toggleRail(); });
@@ -544,6 +617,58 @@ public:
             });
         };
 
+        versionsView->checkRequested = [this] {
+            versionsView->appendLog("开始扫描本机 Agent/CLI 并比对远程最新版本…");
+            refreshVersions(true);
+        };
+        versionsView->updateRequested = [this](const QString &id) {
+            versionsView->appendLog("已触发更新任务：" + id);
+            request("POST", "/api/versions/update", {{"id", id}}, [this, id](const QJsonObject &res) {
+                if (res.contains("error")) {
+                    const QString msg = res.value("message").toString("触发更新失败");
+                    versionsView->appendLog("更新失败：" + msg);
+                    notify(msg, "danger");
+                    return;
+                }
+                if (res.contains("versions")) {
+                    versionsView->setState(res.value("versions").toObject());
+                }
+                notify("已开始后台更新 " + id + "，请稍候…", "info");
+            });
+        };
+        versionsView->rollbackRequested = [this](const QString &id) {
+            versionsView->appendLog("已触发回退任务：" + id);
+            request("POST", "/api/versions/rollback", {{"id", id}}, [this, id](const QJsonObject &res) {
+                if (res.contains("error")) {
+                    const QString msg = res.value("message").toString("触发回退失败");
+                    versionsView->appendLog("回退失败：" + msg);
+                    notify(msg, "danger");
+                    return;
+                }
+                if (res.contains("versions")) {
+                    versionsView->setState(res.value("versions").toObject());
+                }
+                notify("已开始后台回退 " + id + "…", "warning");
+            });
+        };
+        versionsView->cleanupRequested = [this] {
+            request("POST", "/api/versions/cleanup", {}, [this](const QJsonObject &res) {
+                if (res.contains("error")) {
+                    notify("清理失败：" + res.value("message").toString(), "danger");
+                    return;
+                }
+                const int count = res.value("cleanup").toObject().value("count").toInt();
+                if (res.contains("versions")) {
+                    versionsView->setState(res.value("versions").toObject());
+                }
+                const QString msg = count > 0
+                    ? QString("已清理 %1 个超过 3 天的过期旧版本备份").arg(count)
+                    : QString("当前没有超过 3 天的过期旧版本备份");
+                versionsView->appendLog(msg);
+                notify(msg, count > 0 ? "success" : "info");
+            });
+        };
+
         // Polling timers
         auto *stateTimer = new QTimer(this);
         connect(stateTimer, &QTimer::timeout, this, [this] { refreshState(); });
@@ -553,6 +678,9 @@ public:
         connect(logTimer, &QTimer::timeout, this, [this] {
             if (pages->currentIndex() == PageProgress && progressView->isSelectedActive()) {
                 refreshLogs(progressView->activeTaskId());
+            }
+            if (pages->currentIndex() == PageVersions && versionsView->hasActiveWork()) {
+                refreshVersions(false);
             }
         });
         logTimer->start(1000);

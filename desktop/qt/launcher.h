@@ -1,5 +1,9 @@
 #pragma once
 #include <QtWidgets>
+#include <QFile>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QSettings>
 #include <QStandardPaths>
 
@@ -48,27 +52,72 @@ inline QString resolvePython(const QString &explicitPython, const QString &sourc
     return QStandardPaths::findExecutable("python3");
 }
 
-inline QStringList recentProjects() {
-    auto settings = preferences();
-    const QStringList stored = settings.value("projects/recent").toStringList();
-    QStringList valid;
-    for (const auto &item : stored) {
-        const QString normalized = QDir::cleanPath(item);
-        if (!normalized.isEmpty() && QDir(normalized).exists() && !valid.contains(normalized, Qt::CaseInsensitive)) {
-            valid.append(normalized);
+inline QString sharedProjectsFile() {
+    const QString overridePath = qEnvironmentVariable("AGENT_BRIDGE_PROJECTS_FILE").trimmed();
+    if (!overridePath.isEmpty()) return QDir::cleanPath(overridePath);
+    return QDir::cleanPath(QDir::homePath() + "/.conductor/projects.json");
+}
+
+inline QStringList readSharedRecentProjects() {
+    QStringList out;
+    QFile file(sharedProjectsFile());
+    if (!file.open(QIODevice::ReadOnly)) return out;
+    const auto doc = QJsonDocument::fromJson(file.readAll());
+    QJsonArray items;
+    if (doc.isObject()) {
+        items = doc.object().value("projects").toArray();
+    } else if (doc.isArray()) {
+        items = doc.array();
+    }
+    for (const auto &entry : items) {
+        QString rawPath;
+        if (entry.isString()) {
+            rawPath = entry.toString();
+        } else if (entry.isObject()) {
+            rawPath = entry.toObject().value("path").toString();
+        }
+        const QString normalized = QDir::cleanPath(rawPath);
+        if (!normalized.isEmpty() && QDir(normalized).exists() && !out.contains(normalized, Qt::CaseInsensitive)) {
+            out.append(normalized);
         }
     }
+    return out;
+}
+
+inline QStringList recentProjects(const QStringList &extra = {}) {
+    auto settings = preferences();
+    const QStringList stored = settings.value("projects/recent").toStringList();
+    const QStringList shared = readSharedRecentProjects();
+    QStringList valid;
+    auto appendUnique = [&](const QStringList &source) {
+        for (const auto &item : source) {
+            const QString normalized = QDir::cleanPath(item);
+            if (!normalized.isEmpty() && QDir(normalized).exists() && !valid.contains(normalized, Qt::CaseInsensitive)) {
+                valid.append(normalized);
+                if (valid.size() >= 20) return;
+            }
+        }
+    };
+    appendUnique(extra);
+    appendUnique(shared);
+    appendUnique(stored);
     return valid;
 }
 
 inline void recordRecentProject(const QString &projectPath) {
     const QString normalized = QDir::cleanPath(QDir(projectPath).absolutePath());
     if (normalized.isEmpty() || !QDir(normalized).exists()) return;
-    QStringList list = recentProjects();
-    list.removeAll(normalized);
-    list.prepend(normalized);
-    while (list.size() > 10) list.removeLast();
     auto settings = preferences();
+    const QStringList stored = settings.value("projects/recent").toStringList();
+    QStringList list;
+    list.append(normalized);
+    for (const auto &item : stored) {
+        const QString cleaned = QDir::cleanPath(item);
+        if (!cleaned.isEmpty() && QDir(cleaned).exists() && !list.contains(cleaned, Qt::CaseInsensitive)) {
+            list.append(cleaned);
+            if (list.size() >= 20) break;
+        }
+    }
     settings.setValue("projects/recent", list);
     settings.setValue("projects/last", normalized);
 }

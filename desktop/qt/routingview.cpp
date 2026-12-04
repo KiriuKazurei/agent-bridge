@@ -16,30 +16,57 @@ RouteArrowWidget::RouteArrowWidget(QWidget *parent) : QWidget(parent) {
     setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Expanding);
 }
 
+bool RouteArrowWidget::motionEnabled() const {
+    bool motion = style()->styleHint(QStyle::SH_Widget_Animate, nullptr, this);
+#ifdef Q_OS_WIN
+    BOOL enabled = TRUE;
+    if (SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &enabled, 0))
+        motion = motion && enabled;
+#endif
+    return motion;
+}
+
 void RouteArrowWidget::setFlow(const QString &mode, const QString &status, const QColor &color,
                                const QString &key, bool running, bool completed) {
     const bool same = !key.isEmpty() && key == routeKey;
-    const bool send = running && (!same || !awaitingReply);
     const bool reply = same && awaitingReply && completed;
     modeText = mode;
     statusText = status;
     lineColor = color;
     routeKey = key;
     awaitingReply = running;
-    if (send || reply) {
+
+    if (running) {
+        const bool alreadyLooping = !returning
+            && flowAnimation.loopCount() == -1
+            && flowAnimation.state() == QAbstractAnimation::Running;
+        returning = false;
+        flowAnimation.setLoopCount(-1);
+        if (!alreadyLooping && isVisible() && motionEnabled()) {
+            flowAnimation.stop();
+            flowAnimation.start();
+        }
+    } else if (reply) {
+        returning = true;
         flowAnimation.stop();
-        returning = reply;
-        bool motion = style()->styleHint(QStyle::SH_Widget_Animate, nullptr, this);
-#ifdef Q_OS_WIN
-        BOOL enabled = TRUE;
-        if (SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &enabled, 0))
-            motion = motion && enabled;
-#endif
-        if (motion && isVisible()) flowAnimation.start();
-    } else if (!same || (!running && !(returning && completed))) {
+        flowAnimation.setLoopCount(1);
+        if (isVisible() && motionEnabled()) {
+            flowAnimation.start();
+        }
+    } else if (!same || !(returning && completed)) {
+        returning = false;
         flowAnimation.stop();
     }
     update();
+}
+
+void RouteArrowWidget::showEvent(QShowEvent *event) {
+    QWidget::showEvent(event);
+    if (awaitingReply && flowAnimation.state() != QAbstractAnimation::Running && motionEnabled()) {
+        returning = false;
+        flowAnimation.setLoopCount(-1);
+        flowAnimation.start();
+    }
 }
 
 void RouteArrowWidget::hideEvent(QHideEvent *event) {
@@ -85,7 +112,9 @@ void RouteArrowWidget::paintEvent(QPaintEvent *) {
         const qreal travel = t * t * (3 - 2 * t);
         const qreal x = left + (right - left) * (returning ? 1 - travel : travel);
         const qreal lift = std::sin(3.14159265 * t);
+        const qreal fade = qBound<qreal>(0.0, qMin(t, 1.0 - t) / 0.12, 1.0);
         p.save();
+        p.setOpacity(fade);
         p.translate(x, cy - 4 * lift);
         p.rotate(-direction * 6 * lift);
         p.setBrush(lineColor.lighter(150));

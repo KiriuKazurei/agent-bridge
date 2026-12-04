@@ -20,12 +20,20 @@ class ProgressView : public QWidget {
     QPushButton *rerunBtn = new QPushButton("原样重跑");
     QPushButton *copyBtn = new QPushButton("复制输出");
     QTabWidget *tabs = new QTabWidget;
+    QTreeWidget *eventList = new QTreeWidget;
+    QPlainTextEdit *eventDetail = new QPlainTextEdit;
+    QStackedWidget *activityPage = new QStackedWidget;
+    QLabel *emptyActivity = new QLabel;
+    QJsonArray events;
     QPlainTextEdit *stdoutEdit = new QPlainTextEdit;
     QPlainTextEdit *stderrEdit = new QPlainTextEdit;
     QPlainTextEdit *promptEdit = new QPlainTextEdit;
     QPlainTextEdit *resultEdit = new QPlainTextEdit;
 
     void renderHeader();
+    void clearLogs();
+    void setEvents(const QJsonArray &items);
+    void showEventDetail();
 
 public:
     explicit ProgressView(QWidget *parent = nullptr);

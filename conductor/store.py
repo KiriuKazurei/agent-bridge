@@ -39,6 +39,9 @@ CREATE TABLE IF NOT EXISTS tasks (
     stderr_path TEXT NOT NULL DEFAULT '',
     cancel_marker TEXT NOT NULL DEFAULT '',
     exit_code INTEGER,
+    lifecycle TEXT NOT NULL DEFAULT 'detached',
+    owner_pid INTEGER,
+    owner_instance TEXT NOT NULL DEFAULT '',
     created_at REAL NOT NULL,
     started_at REAL,
     updated_at REAL NOT NULL,
@@ -93,6 +96,9 @@ _UPDATABLE_TASK_FIELDS = frozenset({
     "stderr_path",
     "cancel_marker",
     "exit_code",
+    "lifecycle",
+    "owner_pid",
+    "owner_instance",
     "started_at",
     "updated_at",
     "finished_at",
@@ -146,6 +152,19 @@ class BridgeStore:
         self.logs_dir.mkdir(parents=True, exist_ok=True)
         with self._connect() as conn:
             conn.executescript(_SCHEMA)
+            self._ensure_migrations(conn)
+
+    @staticmethod
+    def _ensure_migrations(conn: sqlite3.Connection) -> None:
+        columns = {row["name"] for row in conn.execute("PRAGMA table_info(tasks)").fetchall()}
+        migrations = (
+            ("lifecycle", "TEXT NOT NULL DEFAULT 'detached'"),
+            ("owner_pid", "INTEGER"),
+            ("owner_instance", "TEXT NOT NULL DEFAULT ''"),
+        )
+        for col, ddl in migrations:
+            if col not in columns:
+                conn.execute(f"ALTER TABLE tasks ADD COLUMN {col} {ddl}")
 
     @contextmanager
     def _connect(self):
@@ -179,6 +198,9 @@ class BridgeStore:
         executor_provider: str = "",
         reasoning_effort: str = "",
         task_id: str = "",
+        lifecycle: str = "detached",
+        owner_pid: int | None = None,
+        owner_instance: str = "",
     ) -> dict[str, Any]:
         now = time.time()
         tid = task_id.strip() if task_id else make_task_id()
@@ -187,6 +209,7 @@ class BridgeStore:
         stdout_path = str(self.logs_dir / f"{tid}.stdout.log")
         stderr_path = str(self.logs_dir / f"{tid}.stderr.log")
         cancel_marker = str(self.logs_dir / f"{tid}.cancel")
+        clean_lifecycle = (lifecycle or "detached").strip().lower() or "detached"
         with self._connect() as conn:
             conn.execute(
                 """
@@ -195,8 +218,9 @@ class BridgeStore:
                     caller_host, caller_model, caller_session_id,
                     executor_host, executor_mode, executor_model, executor_provider, reasoning_effort,
                     status, stdout_path, stderr_path, cancel_marker,
+                    lifecycle, owner_pid, owner_instance,
                     created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     tid,
@@ -214,6 +238,9 @@ class BridgeStore:
                     stdout_path,
                     stderr_path,
                     cancel_marker,
+                    clean_lifecycle,
+                    owner_pid,
+                    (owner_instance or "").strip(),
                     now,
                     now,
                 ),
@@ -246,6 +273,36 @@ class BridgeStore:
             rows = conn.execute(
                 "SELECT * FROM tasks WHERE status IN ('queued', 'running') ORDER BY created_at DESC"
             ).fetchall()
+        return [_row_to_task(r) for r in rows if r is not None]
+
+    def list_owned_active(
+        self,
+        owner_instance: str,
+        *,
+        lifecycle: str | None = None,
+    ) -> list[dict[str, Any]]:
+        owner = (owner_instance or "").strip()
+        if not owner:
+            return []
+        with self._connect() as conn:
+            if lifecycle:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM tasks
+                    WHERE owner_instance = ? AND lifecycle = ? AND status IN ('queued', 'running')
+                    ORDER BY created_at DESC
+                    """,
+                    (owner, lifecycle.strip().lower()),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM tasks
+                    WHERE owner_instance = ? AND status IN ('queued', 'running')
+                    ORDER BY created_at DESC
+                    """,
+                    (owner,),
+                ).fetchall()
         return [_row_to_task(r) for r in rows if r is not None]
 
     def update_task(self, task_id: str, **fields: Any) -> dict[str, Any] | None:

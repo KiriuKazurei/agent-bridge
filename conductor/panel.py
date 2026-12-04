@@ -19,24 +19,56 @@ from conductor.errors import BridgeError
 from conductor.executors import ExecutorManager
 from conductor.mcp_deploy import install_mcp_host, mcp_status, probe_mcp_server, uninstall_mcp_host
 from conductor.probe import ActiveProbe
+from conductor.progress import output_events
+from conductor.projects import list_recent_projects, record_project
 from conductor.store import BridgeStore
+from conductor.version_manager import VersionManager
 
 
 class BridgeBackend:
-    """In-process backend wiring SQLite store, executors, active probe, and MCP deployment."""
+    """In-process backend wiring SQLite store, executors, active probe, MCP deployment, and version management."""
 
-    def __init__(self, project_path: str | Path, *, probe_interval: float = 3.0, cli_runner=None, mcp_overrides=None):
+    def __init__(
+        self,
+        project_path: str | Path,
+        *,
+        probe_interval: float = 3.0,
+        cli_runner=None,
+        mcp_overrides=None,
+        version_manager: VersionManager | None = None,
+    ):
         self.project_path = Path(project_path).resolve()
+        record_project(self.project_path, source="desktop")
         self.store = BridgeStore(self.project_path)
         self.executors = ExecutorManager(self.store, cli_runner=cli_runner)
         self.probe = ActiveProbe(self.store, interval=probe_interval)
         self.mcp_overrides = mcp_overrides
+        self.versions = version_manager or VersionManager()
+        self._cleanup_stop = threading.Event()
+        self._cleanup_thread: threading.Thread | None = None
 
     def start(self) -> None:
         self.probe.sample()
         self.probe.start()
+        self.versions.cleanup_expired_backups()
+        if self._cleanup_thread is None or not self._cleanup_thread.is_alive():
+            self._cleanup_stop.clear()
+            self._cleanup_thread = threading.Thread(
+                target=self._cleanup_loop,
+                name="version-backup-cleanup",
+                daemon=True,
+            )
+            self._cleanup_thread.start()
+
+    def _cleanup_loop(self) -> None:
+        while not self._cleanup_stop.wait(1800.0):
+            try:
+                self.versions.cleanup_expired_backups()
+            except Exception:
+                pass
 
     def close(self) -> None:
+        self._cleanup_stop.set()
         self.probe.close()
 
     def state_payload(self) -> dict[str, Any]:
@@ -44,6 +76,7 @@ class BridgeBackend:
         tasks = self.store.list_tasks(limit=200)
         return {
             "project": str(self.project_path),
+            "recent_projects": list_recent_projects(),
             "service": {
                 "pid": os.getpid(),
                 "version": __version__,
@@ -64,6 +97,7 @@ class BridgeBackend:
             task_id = (qs.get("id") or [""])[0]
             tail = int((qs.get("tail") or ["400"])[0] or 400)
             logs = self.executors.read_logs(task_id, tail_lines=tail)
+            logs["events"] = output_events(logs["stdout"])
             probe = self.probe.latest()
             logs["probe"] = probe.get("executors", {}).get(task_id)
             return 200, logs
@@ -80,12 +114,15 @@ class BridgeBackend:
             )
         if path == "/api/mcp/status":
             return 200, mcp_status(self.mcp_overrides)
+        if path == "/api/versions":
+            return 200, self.versions.snapshot(ensure_local=True)
         if path == "/api/health":
             return 200, {"ok": True, "pid": os.getpid(), "version": __version__}
         return 404, {"error": "not_found", "message": f"未知接口: {path}"}
 
     def handle_post(self, path: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         if path == "/api/tasks/dispatch":
+            record_project(self.project_path, source="panel_dispatch")
             task = self.executors.dispatch(
                 prompt=str(body.get("prompt", "")),
                 executor_host=str(body.get("executor", "")),
@@ -140,6 +177,18 @@ class BridgeBackend:
             return 200, {"ok": True, "receipt": receipt, "mcp": mcp_status(self.mcp_overrides)}
         if path == "/api/mcp/probe":
             return 200, {"ok": True, "probe": probe_mcp_server()}
+        if path == "/api/versions/check":
+            check_remote = bool(body.get("check_remote", True))
+            return 200, {"ok": True, "versions": self.versions.start_async_check(check_remote=check_remote)}
+        if path == "/api/versions/update":
+            job = self.versions.start_update(str(body.get("id", "")))
+            return 200, {"ok": True, "job": job, "versions": self.versions.snapshot()}
+        if path == "/api/versions/rollback":
+            job = self.versions.start_rollback(str(body.get("id", "")))
+            return 200, {"ok": True, "job": job, "versions": self.versions.snapshot()}
+        if path == "/api/versions/cleanup":
+            result = self.versions.cleanup_expired_backups()
+            return 200, {"ok": True, "cleanup": result, "versions": self.versions.snapshot()}
         return 404, {"error": "not_found", "message": f"未知接口: {path}"}
 
 

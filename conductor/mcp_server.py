@@ -8,13 +8,16 @@ import os
 import sys
 import time
 import traceback
+import uuid
 from pathlib import Path
 from typing import Any
 
 from conductor import __version__
 from conductor.errors import BridgeError
 from conductor.executors import ExecutorManager, SUPPORTED_HOSTS
+from conductor.lifecycle import normalize_lifecycle, reconcile_active
 from conductor.probe import ActiveProbe
+from conductor.projects import record_project
 from conductor.store import ACTIVE_TASK_STATUSES, BridgeStore
 
 PROTOCOL = "2024-11-05"
@@ -49,6 +52,11 @@ TOOLS: list[tuple[str, str, dict[str, Any], list[str]]] = [
             },
             "caller_model": {"type": "string", "description": "发派端当前使用的模型名（用于在路由页展示谁指挥谁）"},
             "caller_session_id": {"type": "string", "description": "可选发派端会话 ID（用于探针检测发派端活跃态）"},
+            "lifecycle": {
+                "type": "string",
+                "enum": ["attached", "detached"],
+                "description": "任务生命周期：attached（默认，跟随当前 MCP 实例，关闭即停止）或 detached（长任务，宿主重载后继续运行）",
+            },
         },
         ["prompt", "executor"],
     ),
@@ -169,19 +177,40 @@ def tool_specs() -> list[dict[str, Any]]:
 
 
 class _ProjectBundle:
-    def __init__(self, project_path: Path, *, cli_runner=None):
+    def __init__(
+        self,
+        project_path: Path,
+        *,
+        cli_runner=None,
+        owner_instance: str = "",
+        default_lifecycle: str = "attached",
+    ):
         self.project_path = project_path
         self.store = BridgeStore(project_path)
-        self.executors = ExecutorManager(self.store, cli_runner=cli_runner)
+        self.executors = ExecutorManager(
+            self.store,
+            cli_runner=cli_runner,
+            owner_instance=owner_instance,
+            default_lifecycle=default_lifecycle,
+        )
         self.probe = ActiveProbe(self.store)
 
 
 class BridgeMcpServer:
     """Stateless-friendly MCP dispatcher supporting seamless project switching."""
 
-    def __init__(self, default_project: str | Path | None = None, *, cli_runner=None):
+    def __init__(
+        self,
+        default_project: str | Path | None = None,
+        *,
+        cli_runner=None,
+        default_lifecycle: str = "attached",
+        owner_instance: str = "",
+    ):
         self._default_project = Path(default_project).resolve() if default_project else Path.cwd().resolve()
         self._cli_runner = cli_runner
+        self._default_lifecycle = normalize_lifecycle(default_lifecycle, default="attached")
+        self._owner_instance = (owner_instance or "").strip() or f"mcp:{os.getpid()}:{uuid.uuid4().hex[:6]}"
         self._bundles: dict[str, _ProjectBundle] = {}
         self._handlers = {
             "bridge_dispatch": self._dispatch,
@@ -202,12 +231,30 @@ class BridgeMcpServer:
         key = os.path.normcase(str(target))
         bundle = self._bundles.get(key)
         if bundle is None:
-            bundle = _ProjectBundle(target, cli_runner=self._cli_runner)
+            bundle = _ProjectBundle(
+                target,
+                cli_runner=self._cli_runner,
+                owner_instance=self._owner_instance,
+                default_lifecycle=self._default_lifecycle,
+            )
             self._bundles[key] = bundle
         return bundle
 
+    def call_tool(self, name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
+        handler = self._handlers.get(name)
+        if handler is None:
+            raise BridgeError("unknown_tool", f"未知工具: {name}")
+        return handler(arguments or {})
+
+    def shutdown(self, *, reason: str = "所属 MCP 实例已退出，任务已中止") -> list[dict[str, Any]]:
+        cancelled: list[dict[str, Any]] = []
+        for bundle in list(self._bundles.values()):
+            cancelled.extend(bundle.executors.shutdown_owned(reason=reason))
+        return cancelled
+
     def _dispatch(self, args: dict[str, Any]) -> dict[str, Any]:
         bundle = self._bundle(args.get("project_path"))
+        record_project(bundle.project_path, source="mcp_dispatch")
         task = bundle.executors.dispatch(
             prompt=args["prompt"],
             executor_host=args["executor"],
@@ -221,6 +268,7 @@ class BridgeMcpServer:
             caller_host=args.get("caller_host", "unknown"),
             caller_model=args.get("caller_model", ""),
             caller_session_id=args.get("caller_session_id", ""),
+            lifecycle=args.get("lifecycle", ""),
         )
         return {
             "project": str(bundle.project_path),
@@ -230,6 +278,7 @@ class BridgeMcpServer:
 
     def _status(self, args: dict[str, Any]) -> dict[str, Any]:
         bundle = self._bundle(args.get("project_path"))
+        reconcile_active(bundle.store)
         probe = bundle.probe.sample()
         task_id = args.get("task_id")
         if task_id:
@@ -257,6 +306,7 @@ class BridgeMcpServer:
         deadline = time.monotonic() + timeout
 
         while True:
+            reconcile_active(bundle.store)
             probe = bundle.probe.sample()
             tasks = [bundle.store.get_task(tid) for tid in task_ids]
             missing = [tid for tid, t in zip(task_ids, tasks) if t is None]
@@ -407,15 +457,14 @@ class BridgeMcpServer:
         if method == "tools/call":
             name = params.get("name", "")
             arguments = params.get("arguments") or {}
-            handler = self._handlers.get(name)
-            if handler is None:
+            if name not in self._handlers:
                 return {
                     "jsonrpc": "2.0",
                     "id": msg_id,
                     "error": {"code": -32601, "message": f"未知工具: {name}"},
                 }
             try:
-                data = handler(arguments)
+                data = self.call_tool(name, arguments)
                 return {
                     "jsonrpc": "2.0",
                     "id": msg_id,
@@ -491,21 +540,24 @@ def main(argv: list[str] | None = None) -> None:
     stdin = sys.stdin.buffer
     stdout = sys.stdout.buffer
 
-    while True:
-        try:
-            message, framed = _read_message(stdin)
-        except (ValueError, UnicodeError) as exc:
-            _write_message(
-                stdout,
-                {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": f"JSON 解析失败: {exc}"}},
-                False,
-            )
-            continue
-        if message is None:
-            break
-        response = server.handle_message(message)
-        if response is not None:
-            _write_message(stdout, response, framed)
+    try:
+        while True:
+            try:
+                message, framed = _read_message(stdin)
+            except (ValueError, UnicodeError) as exc:
+                _write_message(
+                    stdout,
+                    {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": f"JSON 解析失败: {exc}"}},
+                    False,
+                )
+                continue
+            if message is None:
+                break
+            response = server.handle_message(message)
+            if response is not None:
+                _write_message(stdout, response, framed)
+    finally:
+        server.shutdown()
 
 
 if __name__ == "__main__":

@@ -27,6 +27,7 @@ from conductor.mcp_server import BridgeMcpServer, tool_specs
 from conductor.panel import BridgeBackend, make_http_server
 from conductor.probe import ActiveProbe, process_state
 from conductor.store import BridgeStore
+from conductor.version_manager import VersionManager
 
 
 def test_store_and_model_routing_matrix(tmp_path: Path):
@@ -89,6 +90,48 @@ def test_cli_command_builders_and_result_extraction():
 
     claude_jsonl = json.dumps({"type": "result", "result": "Claude final answer"})
     assert extract_result_text(claude_jsonl) == "Claude final answer"
+
+
+def test_structured_progress_reads_existing_log_snapshots():
+    from conductor.progress import output_events
+
+    def snapshot(*records):
+        return output_events("\n".join(
+            record if isinstance(record, str) else json.dumps(record) for record in records
+        ))
+
+    command = {"type": "command_execution", "id": "cmd1", "command": "pytest"}
+    start = {"type": "item.started", "item": command}
+    end = {"type": "item.completed", "item": {**command, "aggregated_output": "failure\nline 2", "exit_code": 1}}
+    assert snapshot(start)[0]["status"] == "进行中"
+    for events in (snapshot(start, end), snapshot(end)):
+        assert len(events) == 1
+        assert events[0]["summary"] == "pytest"
+        assert events[0]["status"] == "失败"
+        assert "failure\nline 2" in events[0]["detail"]
+        assert "退出码：1" in events[0]["detail"]
+
+    events = snapshot(
+        {"type": "assistant", "message": {"content": [
+            {"type": "text", "text": "查看文件"},
+            {"type": "tool_use", "id": "read1", "name": "Read", "input": {"path": "a.py"}},
+        ]}},
+        {"type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "read1", "content": "contents"},
+        ]}},
+        {"type": "result", "is_error": False, "result": "结束"},
+    )
+    assert [event["kind"] for event in events] == ["消息", "工具", "结果"]
+    assert events[1]["summary"] == "Read"
+    assert all(part in events[1]["detail"] for part in ("a.py", "contents"))
+
+    cursor = snapshot({"type": "tool_call", "subtype": "completed", "call_id": "1",
+                       "tool_call": {"shellToolCall": {"args": {"command": "pwd"}, "result": {"success": {"stdout": "here"}}}}})
+    assert cursor[0]["summary"] == "pwd" and "here" in cursor[0]["detail"]
+    other = snapshot("日志第一行", "  第二行", {"type": "future.event", "value": 42}, '{"type":')
+    assert other[0]["detail"] == "日志第一行\n  第二行"
+    assert "42" in other[1]["detail"] and other[2]["detail"] == '{"type":'
+    assert snapshot() == []
 
 
 def test_executor_cli_run_and_rerun(tmp_path: Path):
@@ -282,7 +325,12 @@ def test_panel_http_api_end_to_end(tmp_path: Path):
         "codex": tmp_path / "codex.toml",
         "claude": tmp_path / "claude.json",
     }
-    backend = BridgeBackend(tmp_path, probe_interval=10.0, mcp_overrides=overrides)
+    backend = BridgeBackend(
+        tmp_path,
+        probe_interval=10.0,
+        mcp_overrides=overrides,
+        version_manager=VersionManager(state_dir=tmp_path / "versions"),
+    )
     backend.start()
     httpd, token = make_http_server(backend, port=0)
     port = httpd.server_address[1]
@@ -318,6 +366,12 @@ def test_panel_http_api_end_to_end(tmp_path: Path):
             "caller_model": "gpt-5.4",
         })
         tid = d["task"]["task_id"]
+        _, logs = api("GET", f"/api/task/logs?id={tid}")
+        assert logs["events"] == []
+        Path(d["task"]["stdout_path"]).write_text('{"type":"result","result":"已完成"}\n', encoding="utf-8")
+        _, logs = api("GET", f"/api/task/logs?id={tid}")
+        assert logs["events"][0]["summary"] == "已完成"
+        assert json.loads(logs["stdout"])["result"] == "已完成"
         _, c = api("POST", "/api/tasks/cancel", {"task_id": tid})
         assert c["task"]["status"] == "cancelled"
 
@@ -348,4 +402,49 @@ def test_panel_http_api_end_to_end(tmp_path: Path):
     finally:
         httpd.shutdown()
         httpd.server_close()
+        backend.close()
+
+
+def test_dispatch_auto_records_recent_projects(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    registry = tmp_path / "global-projects.json"
+    monkeypatch.setenv("AGENT_BRIDGE_PROJECTS_FILE", str(registry))
+
+    proj_a = tmp_path / "proj-a"
+    proj_b = tmp_path / "proj-b"
+    proj_a.mkdir()
+    proj_b.mkdir()
+
+    server = BridgeMcpServer(proj_a)
+    for prompt, target in [("Task in A", proj_a), ("Task in B", proj_b)]:
+        resp = server.handle_message({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "bridge_dispatch",
+                "arguments": {
+                    "prompt": prompt,
+                    "executor": "cursor",
+                    "mode": "mcp",
+                    "project_path": str(target),
+                },
+            },
+        })
+        assert resp is not None
+        assert resp["result"]["isError"] is False
+        time.sleep(0.01)
+
+    backend = BridgeBackend(
+        proj_a,
+        probe_interval=60.0,
+        version_manager=VersionManager(state_dir=tmp_path / "versions"),
+    )
+    try:
+        state = backend.state_payload()
+        recent = state["recent_projects"]
+        assert proj_a.resolve().as_posix() in recent
+        assert proj_b.resolve().as_posix() in recent
+        assert recent[0] == proj_a.resolve().as_posix()
+        assert recent[1] == proj_b.resolve().as_posix()
+    finally:
         backend.close()

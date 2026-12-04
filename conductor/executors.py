@@ -15,6 +15,7 @@ from typing import Any, Callable
 from conductor.cli_supervisor import supervised_command
 from conductor.codex_models import discover_codex_models
 from conductor.errors import BridgeError
+from conductor.lifecycle import exit_record_path, normalize_lifecycle, read_exit_record, reconcile_task
 from conductor.store import ACTIVE_TASK_STATUSES, BridgeStore
 
 SUPPORTED_HOSTS = ("antigravity", "cursor", "codex", "claude")
@@ -25,6 +26,62 @@ DEFAULT_CLI_BINS = {
     "claude": ("BRIDGE_CLAUDE_BIN", "claude"),
     "antigravity": ("BRIDGE_AGY_BIN", "agy"),
 }
+
+
+def _merged_search_dirs() -> list[str]:
+    """Return deduplicated PATH directories, merging live Windows registry User/Machine PATH."""
+    raw_entries: list[str] = []
+    env_path = os.environ.get("PATH", "")
+    if env_path:
+        raw_entries.extend(env_path.split(os.pathsep))
+
+    if os.name == "nt":
+        try:
+            import winreg  # type: ignore
+
+            for root, subkey in (
+                (winreg.HKEY_CURRENT_USER, r"Environment"),
+                (winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"),
+            ):
+                try:
+                    with winreg.OpenKey(root, subkey) as key:
+                        val, _ = winreg.QueryValueEx(key, "Path")
+                        if isinstance(val, str) and val.strip():
+                            expanded = os.path.expandvars(val)
+                            raw_entries.extend(expanded.split(os.pathsep))
+                except OSError:
+                    continue
+        except ImportError:
+            pass
+
+        home = Path.home()
+        local_app = Path(os.environ.get("LOCALAPPDATA") or (home / "AppData" / "Local"))
+        roaming_app = Path(os.environ.get("APPDATA") or (home / "AppData" / "Roaming"))
+        for extra in (
+            roaming_app / "npm",
+            home / ".local" / "bin",
+            local_app / "cursor-agent",
+            local_app / "Programs" / "Antigravity" / "bin",
+            local_app / "Programs" / "cursor" / "resources" / "app" / "bin",
+        ):
+            raw_entries.append(str(extra))
+
+    seen: set[str] = set()
+    dirs: list[str] = []
+    for entry in raw_entries:
+        cleaned = entry.strip().strip('"')
+        if not cleaned:
+            continue
+        norm = os.path.normcase(os.path.normpath(cleaned))
+        if norm in seen:
+            continue
+        seen.add(norm)
+        dirs.append(cleaned)
+    return dirs
+
+
+def merged_path_env() -> str:
+    return os.pathsep.join(_merged_search_dirs())
 
 
 def resolve_cli_binary(host: str) -> str | None:
@@ -38,14 +95,15 @@ def resolve_cli_binary(host: str) -> str | None:
     candidate = Path(configured)
     if candidate.is_file():
         return str(candidate.resolve())
-    found = shutil.which(configured)
+
+    search_dirs = _merged_search_dirs()
+    search_path = os.pathsep.join(search_dirs)
+    found = shutil.which(configured, path=search_path)
     if found:
         return found
     if os.name == "nt" and not Path(configured).suffix:
-        for directory in os.environ.get("PATH", "").split(os.pathsep):
-            if not directory:
-                continue
-            for ext in (".ps1", ".cmd", ".exe", ".bat"):
+        for directory in search_dirs:
+            for ext in (".exe", ".cmd", ".bat", ".ps1"):
                 probe = Path(directory) / f"{configured}{ext}"
                 if probe.is_file():
                     return str(probe)
@@ -266,9 +324,17 @@ class ExecutorManager:
         store: BridgeStore,
         *,
         cli_runner: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+        owner_instance: str = "",
+        default_lifecycle: str = "detached",
+        owner_pid: int | None = None,
+        start_watcher: bool = True,
     ):
         self.store = store
         self._cli_runner = cli_runner
+        self.owner_instance = (owner_instance or "").strip()
+        self.default_lifecycle = normalize_lifecycle(default_lifecycle, default="detached")
+        self.owner_pid = int(owner_pid) if owner_pid is not None else os.getpid()
+        self._start_watcher = bool(start_watcher)
         self._lock = threading.Lock()
         self._threads: dict[str, threading.Thread] = {}
 
@@ -395,10 +461,13 @@ class ExecutorManager:
         caller_host: str = "unknown",
         caller_model: str = "",
         caller_session_id: str = "",
+        lifecycle: str = "",
     ) -> dict[str, Any]:
         clean_prompt = (prompt or "").strip()
         if not clean_prompt:
             raise BridgeError("invalid_args", "任务 prompt 不能为空")
+
+        effective_lifecycle = normalize_lifecycle(lifecycle, default=self.default_lifecycle)
 
         host = (executor_host or "").strip().lower()
         if host not in SUPPORTED_HOSTS:
@@ -464,6 +533,9 @@ class ExecutorManager:
             executor_model=effective_model,
             executor_provider=effective_provider,
             reasoning_effort=effective_effort,
+            lifecycle=effective_lifecycle,
+            owner_pid=self.owner_pid,
+            owner_instance=self.owner_instance,
         )
 
         # Save prompt artifact for inspection in GUI
@@ -488,6 +560,9 @@ class ExecutorManager:
         stderr_path = Path(task["stderr_path"])
         cancel_marker = Path(task["cancel_marker"])
         cancel_marker.unlink(missing_ok=True)
+        exit_path = exit_record_path(task)
+        if exit_path is not None:
+            exit_path.unlink(missing_ok=True)
         now = time.time()
 
         if self._cli_runner is not None:
@@ -543,24 +618,38 @@ class ExecutorManager:
             reasoning_effort=task["reasoning_effort"],
             sandbox=sandbox,
         )
-        wrapped = supervised_command(cancel_marker, cmd)
+        task_lifecycle = (task.get("lifecycle") or "detached").strip().lower()
+        attached_owner = int(task.get("owner_pid") or self.owner_pid) if task_lifecycle == "attached" else 0
+        wrapped = supervised_command(cancel_marker, cmd, owner_pid=attached_owner)
 
         stdout_file = stdout_path.open("wb")
         stderr_file = stderr_path.open("wb")
         creationflags = 0
+        breakaway_note = ""
         if os.name == "nt":
             creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
 
-        try:
-            proc = subprocess.Popen(
+        def _spawn(flags: int) -> subprocess.Popen[bytes]:
+            return subprocess.Popen(
                 wrapped,
                 cwd=task["cwd"],
                 stdin=subprocess.PIPE,
                 stdout=stdout_file,
                 stderr=stderr_file,
-                creationflags=creationflags,
+                creationflags=flags,
                 env={**os.environ, "PYTHONUTF8": "1"},
             )
+
+        try:
+            if os.name == "nt" and task_lifecycle == "detached":
+                breakaway = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000)
+                try:
+                    proc = _spawn(creationflags | breakaway)
+                except OSError:
+                    breakaway_note = "（未能脱离宿主 Job）"
+                    proc = _spawn(creationflags)
+            else:
+                proc = _spawn(creationflags)
             if proc.stdin is not None:
                 try:
                     proc.stdin.write(task["prompt"].encode("utf-8"))
@@ -584,8 +673,13 @@ class ExecutorManager:
             status="running",
             pid=proc.pid,
             started_at=now,
-            progress_text=f"已启动 {task['executor_host']} CLI (PID {proc.pid})",
+            progress_text=f"已启动 {task['executor_host']} CLI (PID {proc.pid}){breakaway_note}",
         ) or task
+
+        if not self._start_watcher:
+            stdout_file.close()
+            stderr_file.close()
+            return updated
 
         def _watch():
             try:
@@ -593,6 +687,9 @@ class ExecutorManager:
             finally:
                 stdout_file.close()
                 stderr_file.close()
+            if read_exit_record(updated) is not None:
+                reconcile_task(self.store, updated, result_extractor=extract_result_text)
+                return
             current = self.store.get_task(task_id)
             if not current or current["status"] == "cancelled" or cancel_marker.exists():
                 if current and current["status"] != "cancelled":
@@ -623,7 +720,7 @@ class ExecutorManager:
         thread.start()
         return updated
 
-    def cancel(self, task_id: str) -> dict[str, Any]:
+    def cancel(self, task_id: str, *, reason: str = "") -> dict[str, Any]:
         task = self.store.get_task(task_id)
         if not task:
             raise BridgeError("not_found", f"未找到任务: {task_id}")
@@ -644,9 +741,21 @@ class ExecutorManager:
         return self.store.update_task(
             task_id,
             status="cancelled",
-            progress_text="用户已中止执行",
+            progress_text=(reason or "").strip() or "用户已中止执行",
             finished_at=time.time(),
         ) or task
+
+    def shutdown_owned(self, *, reason: str = "所属 MCP 实例已退出，任务已中止") -> list[dict[str, Any]]:
+        """Cancel all active attached tasks owned by this manager instance."""
+        if not self.owner_instance:
+            return []
+        cancelled: list[dict[str, Any]] = []
+        for task in self.store.list_owned_active(self.owner_instance, lifecycle="attached"):
+            try:
+                cancelled.append(self.cancel(task["task_id"], reason=reason))
+            except BridgeError:
+                pass
+        return cancelled
 
     def rerun(
         self,
@@ -657,6 +766,7 @@ class ExecutorManager:
         model: str | None = None,
         provider: str | None = None,
         reasoning_effort: str | None = None,
+        lifecycle: str | None = None,
     ) -> dict[str, Any]:
         old = self.store.get_task(task_id)
         if not old:
@@ -673,6 +783,7 @@ class ExecutorManager:
             caller_host=old["caller_host"],
             caller_model=old["caller_model"],
             caller_session_id=old["caller_session_id"],
+            lifecycle=old.get("lifecycle", "") if lifecycle is None else lifecycle,
         )
 
     def read_logs(self, task_id: str, *, tail_lines: int = 300) -> dict[str, Any]:

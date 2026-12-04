@@ -11,9 +11,11 @@ class RouteArrowWidget : public QWidget {
     QString routeKey;
     bool awaitingReply = false;
     bool returning = false;
+    bool motionEnabled() const;
 
 protected:
     void paintEvent(QPaintEvent *) override;
+    void showEvent(QShowEvent *event) override;
     void hideEvent(QHideEvent *event) override;
 
 public:

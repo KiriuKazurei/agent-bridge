@@ -35,10 +35,13 @@ qt_add_executable(ConductorDesktop WIN32
   qt/routingview.h
   qt/mcpdeployview.cpp
   qt/mcpdeployview.h
+  qt/versionsview.cpp
+  qt/versionsview.h
 )
 
 qt_add_resources(ConductorDesktop "icons" PREFIX "/" BASE "qt" FILES
   qt/icons/api.svg
+  qt/icons/appstore.svg
   qt/icons/cluster.svg
   qt/icons/profile.svg
   qt/icons/menu-fold.svg
